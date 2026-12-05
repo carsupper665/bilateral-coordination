@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <title>雙側協調</title>
+</head>
+<body>
+  <button id="ping" disabled>Ping</button>
+  <pre id="status" aria-live="polite"></pre>
+  <script>
+    const ping = document.querySelector("#ping");
+    const status = document.querySelector("#status");
+    const { core, event } = window.__TAURI__;
+
+    async function start() {
+      await event.listen("core-event", ({ payload }) => {
+        status.textContent = JSON.stringify(payload, null, 2);
+      });
+
+      ping.addEventListener("click", async () => {
+        try {
+          await core.invoke("send_command", { cmd: { type: "Ping" } });
+        } catch (error) {
+          status.textContent = String(error);
+        }
+      });
+      ping.disabled = false;
+    }
+
+    start().catch((error) => {
+      status.textContent = String(error);
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+[workspace]
+members = ["main", "ui"]
+default-members = ["main"]
+resolver = "2"
