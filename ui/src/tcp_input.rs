@@ -26,7 +26,14 @@ async fn receive(
 ) -> io::Result<()> {
     let mut bytes = [0; 4096];
     loop {
-        let (mut stream, peer) = listener.accept().await?;
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                eprintln!("Failed to accept TCP input: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         loop {
             let len = match stream.read(&mut bytes).await {
                 Ok(0) => break,
