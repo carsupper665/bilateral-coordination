@@ -67,7 +67,16 @@ mod tests {
     #[tokio::test]
     async fn forwards_frames_on_initial_connection_and_reconnect() {
         timeout(Duration::from_secs(5), async {
-            let mut core = main::spawn(Config::default());
+            let mut core = main::spawn(Config {
+                database_url: "sqlite::memory:".into(),
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                core.events.recv().await,
+                Some(Event::CalibrationStatus { .. })
+            ));
             let address = start("127.0.0.1:0", core.inputs.clone(), Instant::now())
                 .await
                 .unwrap();
