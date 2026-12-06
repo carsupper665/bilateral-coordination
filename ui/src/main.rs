@@ -1,4 +1,7 @@
+mod tcp_input;
+
 use main::{Command, Config, Handle};
+use std::time::Instant;
 use tauri::{Emitter, Manager, State};
 use tokio::sync::mpsc;
 
@@ -14,15 +17,25 @@ async fn send_command(
 }
 
 fn main() {
+    let started_at = Instant::now();
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let Handle {
                 inputs,
                 commands,
                 mut events,
             } = tauri::async_runtime::block_on(async { main::spawn(Config::from_env()) });
-            app.manage(inputs);
+            app.manage(inputs.clone());
             app.manage(commands);
+
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = tcp_input::start(tcp_input::ADDRESS, inputs, started_at).await {
+                    eprintln!(
+                        "Failed to bind TCP input at {}: {error}",
+                        tcp_input::ADDRESS
+                    );
+                }
+            });
 
             let app = app.handle().clone();
             tauri::async_runtime::spawn(async move {

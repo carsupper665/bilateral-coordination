@@ -9,4 +9,4 @@ tauri-build = "2"
 [dependencies]
 main = { path = "../main" }
 tauri = "2"
-tokio = { version = "1", features = ["sync"] }
+tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }

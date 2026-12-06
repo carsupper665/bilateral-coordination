@@ -7,14 +7,28 @@
 <body>
   <button id="ping" disabled>Ping</button>
   <pre id="status" aria-live="polite"></pre>
+  <h2>受力原始值</h2>
+  <pre id="raw">FL —    FR —    RL —    RR —</pre>
+  <h2>解碼統計</h2>
+  <pre id="stats"></pre>
   <script>
     const ping = document.querySelector("#ping");
     const status = document.querySelector("#status");
+    const raw = document.querySelector("#raw");
+    const stats = document.querySelector("#stats");
+    const channels = ["FL", "FR", "RL", "RR"];
     const { core, event } = window.__TAURI__;
 
     async function start() {
       await event.listen("core-event", ({ payload }) => {
-        status.textContent = JSON.stringify(payload, null, 2);
+        if (payload.type === "DeviceStatus") {
+          status.textContent = JSON.stringify(payload, null, 2);
+        } else if (payload.type === "Sensor") {
+          raw.textContent = channels.map((channel, index) =>
+            channel + " " + payload.frame.raw[index]
+          ).join("    ");
+          stats.textContent = JSON.stringify(payload.stats, null, 2);
+        }
       });
 
       ping.addEventListener("click", async () => {

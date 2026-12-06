@@ -5,7 +5,7 @@ const SYNC: [u8; 2] = [0xAA, 0x55];
 const CHANNEL_MASK: u8 = 0x0F;
 const CRC_OFFSET: usize = 38;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SensorFrame {
     pub version: u8,
     pub seq: u16,
@@ -45,7 +45,7 @@ fn crc16_ccitt_false(bytes: &[u8]) -> u16 {
     crc
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct DecodeStats {
     pub frames: u64,
     pub comm_errors: u64,

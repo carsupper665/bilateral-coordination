@@ -1,0 +1,92 @@
+use main::Input;
+use std::{io, net::SocketAddr, time::Instant};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
+
+pub const ADDRESS: &str = "127.0.0.1:9000";
+
+pub async fn start(
+    address: &str,
+    inputs: mpsc::Sender<Input>,
+    started_at: Instant,
+) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
+    tokio::spawn(async move {
+        if let Err(error) = receive(listener, inputs, started_at).await {
+            eprintln!("TCP input at {address} stopped: {error}");
+        }
+    });
+    Ok(address)
+}
+
+async fn receive(
+    listener: TcpListener,
+    inputs: mpsc::Sender<Input>,
+    started_at: Instant,
+) -> io::Result<()> {
+    let mut bytes = [0; 4096];
+    loop {
+        let (mut stream, peer) = listener.accept().await?;
+        loop {
+            let len = match stream.read(&mut bytes).await {
+                Ok(0) => break,
+                Ok(len) => len,
+                Err(error) => {
+                    eprintln!("Failed to read TCP input from {peer}: {error}");
+                    break;
+                }
+            };
+            let input = Input::Serial {
+                recv_us: started_at.elapsed().as_micros() as u64,
+                bytes: bytes[..len].to_vec(),
+            };
+            if inputs.send(input).await.is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use main::{
+        sensor::{encode, SensorFrame, VERSION},
+        Config, Event,
+    };
+    use std::time::Duration;
+    use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
+
+    #[tokio::test]
+    async fn forwards_frames_on_initial_connection_and_reconnect() {
+        timeout(Duration::from_secs(5), async {
+            let mut core = main::spawn(Config::default());
+            let address = start("127.0.0.1:0", core.inputs.clone(), Instant::now())
+                .await
+                .unwrap();
+
+            for sequences in [0..3, 3..4] {
+                let mut stream = TcpStream::connect(address).await.unwrap();
+                let frames: Vec<_> = sequences
+                    .map(|seq| SensorFrame {
+                        version: VERSION,
+                        seq,
+                        t_ms: [10, 11, 12, 13],
+                        raw: [i32::from(seq), 20, -30, 40],
+                        valid_mask: 15,
+                    })
+                    .collect();
+                let bytes: Vec<_> = frames.iter().flat_map(encode).collect();
+                stream.write_all(&bytes).await.unwrap();
+                for expected in frames {
+                    assert!(matches!(
+                        core.events.recv().await,
+                        Some(Event::Sensor { frame, .. }) if frame == expected
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("TCP input did not deliver the expected sensor events");
+    }
+}
