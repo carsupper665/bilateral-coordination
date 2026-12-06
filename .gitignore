@@ -2,3 +2,4 @@ target/
 .env
 .serena/
 ui/gen/
+__pycache__/
