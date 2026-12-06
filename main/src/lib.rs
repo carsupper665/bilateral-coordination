@@ -1,4 +1,5 @@
 mod config;
+pub mod sensor;
 
 pub use config::Config;
 use serde::{Deserialize, Serialize};
