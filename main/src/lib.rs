@@ -1,15 +1,21 @@
 mod calibration;
 mod config;
+mod link;
 pub mod sensor;
 mod store;
+mod trigger;
 
 pub use calibration::{Calibration, Channel};
 use calibration::{Sampling, TIMEOUT};
 pub use config::Config;
+use link::Link;
+pub use link::LinkState;
 use sensor::{DecodeStats, Decoder, SensorFrame};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
+pub use trigger::Side;
+use trigger::Trigger;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -17,6 +23,7 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub enum Input {
     Serial { recv_us: u64, bytes: Vec<u8> },
     CameraFrame { capture_us: u64, jpeg: Vec<u8> },
+    Link { connected: bool },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -37,6 +44,14 @@ pub enum Event {
     CalibrationStatus {
         current: Option<Calibration>,
         error: Option<String>,
+    },
+    Link {
+        state: LinkState,
+    },
+    Trigger {
+        side: Side,
+        pressed: bool,
+        t_ms: u32,
     },
     #[serde(skip_deserializing)]
     Sensor {
@@ -66,11 +81,10 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
 
     event_tx.send(calibration.status(None)).await?;
     tokio::spawn(async move {
-        let mut decoder = Decoder::new();
-        let mut serial_inputs = 0;
-        let mut camera_inputs = 0;
+        let mut state = StreamState::default();
         loop {
             let deadline = calibration.active.as_ref().map(|(_, deadline)| *deadline);
+            let stale_deadline = state.link.deadline();
             tokio::select! {
                 _ = async { time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     calibration.active = None;
@@ -78,10 +92,17 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                         break;
                     }
                 }
+                _ = async { time::sleep_until(stale_deadline.unwrap()).await }, if stale_deadline.is_some() => {
+                    if let Some(next) = state.link.check_stale(Instant::now()) {
+                        if event_tx.send(Event::Link { state: next }).await.is_err()
+                            || send_triggers(&event_tx, state.trigger.release_all()).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
                 Some(input) = input_rx.recv() => {
-                    if process_input(
-                        input, &mut decoder, &mut serial_inputs, &mut camera_inputs, &event_tx, &mut calibration,
-                    ).await.is_err() {
+                    if process_input(input, &mut state, &event_tx, &mut calibration).await.is_err() {
                         break;
                     }
                 }
@@ -111,19 +132,20 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                     // The two channels are independent. Count queued inputs before replying.
                     for _ in 0..input_rx.len() {
                         if let Ok(input) = input_rx.try_recv() {
-                            if process_input(
-                                input, &mut decoder, &mut serial_inputs, &mut camera_inputs, &event_tx, &mut calibration,
-                            ).await.is_err() {
+                            if process_input(input, &mut state, &event_tx, &mut calibration).await.is_err() {
                                 return;
                             }
                         }
                     }
                     let status = Event::DeviceStatus {
-                        serial_inputs,
-                        camera_inputs,
+                        serial_inputs: state.serial_inputs,
+                        camera_inputs: state.camera_inputs,
                     };
+                    let link = Event::Link { state: state.link.state() };
                     if event_tx.send(status).await.is_err()
-                        || event_tx.send(calibration.status(None)).await.is_err() {
+                        || event_tx.send(calibration.status(None)).await.is_err()
+                        || event_tx.send(link).await.is_err()
+                    {
                         break;
                     }
                 }
@@ -177,36 +199,77 @@ impl CalibrationState {
     }
 }
 
+#[derive(Default)]
+struct StreamState {
+    decoder: Decoder,
+    serial_inputs: u64,
+    camera_inputs: u64,
+    link: Link,
+    trigger: Trigger,
+}
+
 async fn process_input(
     input: Input,
-    decoder: &mut Decoder,
-    serial_inputs: &mut u64,
-    camera_inputs: &mut u64,
+    state: &mut StreamState,
     events: &mpsc::Sender<Event>,
     calibration: &mut CalibrationState,
 ) -> Result<(), ()> {
     match input {
+        Input::Link { connected } => {
+            if let Some(next) = state.link.on_link(connected, Instant::now()) {
+                events
+                    .send(Event::Link { state: next })
+                    .await
+                    .map_err(|_| ())?;
+                if !connected {
+                    send_triggers(events, state.trigger.release_all()).await?;
+                }
+            }
+        }
         Input::Serial { bytes, .. } => {
-            *serial_inputs += 1;
-            for frame in decoder.push(&bytes) {
+            state.serial_inputs += 1;
+            for frame in state.decoder.push(&bytes) {
+                if let Some(next) = state.link.on_frame(Instant::now()) {
+                    events
+                        .send(Event::Link { state: next })
+                        .await
+                        .map_err(|_| ())?;
+                }
                 if let Some(status) = calibration.sample(&frame).await {
                     events.send(status).await.map_err(|_| ())?;
                 }
                 let kg = calibration
                     .current
                     .as_ref()
-                    .map_or([None; 4], |value| value.kg(&frame));
-                events
-                    .send(Event::Sensor {
-                        frame,
-                        stats: decoder.stats().clone(),
-                        kg,
-                    })
-                    .await
-                    .map_err(|_| ())?;
+                    .map_or([None; 4], |v| v.kg(&frame));
+                let triggers = state.trigger.push(&frame, kg);
+                let event = Event::Sensor {
+                    frame,
+                    stats: state.decoder.stats().clone(),
+                    kg,
+                };
+                events.send(event).await.map_err(|_| ())?;
+                send_triggers(events, triggers).await?;
             }
         }
-        Input::CameraFrame { .. } => *camera_inputs += 1,
+        Input::CameraFrame { .. } => state.camera_inputs += 1,
+    }
+    Ok(())
+}
+
+async fn send_triggers(
+    events: &mpsc::Sender<Event>,
+    triggers: Vec<(Side, bool, u32)>,
+) -> Result<(), ()> {
+    for (side, pressed, t_ms) in triggers {
+        events
+            .send(Event::Trigger {
+                side,
+                pressed,
+                t_ms,
+            })
+            .await
+            .map_err(|_| ())?;
     }
     Ok(())
 }
@@ -288,6 +351,7 @@ mod tests {
             })
         );
         handle.events.recv().await.unwrap(); // Ping also emits CalibrationStatus.
+        handle.events.recv().await.unwrap(); // Ping also emits Link.
 
         let input = Input::Serial {
             recv_us: 1,
@@ -392,8 +456,9 @@ mod tests {
     async fn collect(handle: &mut Handle, command: Command, raw: [i32; 4]) -> (Calibration, Event) {
         handle.commands.send(command).await.unwrap();
         handle.commands.send(Command::Ping).await.unwrap();
-        handle.events.recv().await.unwrap();
-        handle.events.recv().await.unwrap();
+        for _ in 0..3 {
+            handle.events.recv().await.unwrap();
+        }
         let bytes = (0..=10)
             .flat_map(|seq| {
                 let t_ms = [u32::from(seq) * 100; 4];
@@ -489,6 +554,147 @@ mod tests {
             let event: Event = serde_json::from_str(status).unwrap();
             assert_eq!(serde_json::to_string(&event).unwrap(), status);
             assert!(docs.contains(status));
+        }
+    }
+
+    #[tokio::test]
+    async fn calibrated_trigger_stale_release_and_ping_link() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        handle.commands.send(Command::Ping).await.unwrap();
+        let _ = handle.events.recv().await.unwrap();
+        let _ = handle.events.recv().await.unwrap();
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Link {
+                state: LinkState::NeverConnected
+            })
+        );
+
+        collect(&mut handle, Command::Tare, [0; 4]).await;
+        for (idx, ch) in [Channel::FL, Channel::FR, Channel::RL, Channel::RR]
+            .into_iter()
+            .enumerate()
+        {
+            let mut raw = [0; 4];
+            raw[idx] = 10000;
+            collect(
+                &mut handle,
+                Command::Calibrate {
+                    channel: ch,
+                    weight_kg: 10.0,
+                },
+                raw,
+            )
+            .await;
+        }
+
+        time::pause();
+        handle
+            .inputs
+            .send(Input::Link { connected: true })
+            .await
+            .unwrap();
+        let conn = handle.events.recv().await.unwrap();
+        assert_eq!(
+            serde_json::to_string(&conn).unwrap(),
+            r#"{"type":"Link","state":"Connected"}"#
+        );
+
+        // 左側 42 kg（FL 18 + RL 24）、右側 18 kg（FR 8 + RR 10），左佔比 0.7
+        let step_raw = [18000, 8000, 24000, 10000];
+        let bytes: Vec<_> = [2000u32, 2100]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, ms)| {
+                encode(&SensorFrame {
+                    seq: 100 + i as u16,
+                    t_ms: [ms, ms + 1, ms + 2, ms + 3],
+                    raw: step_raw,
+                    valid_mask: 15,
+                    ..FRAME
+                })
+            })
+            .collect();
+        handle
+            .inputs
+            .send(Input::Serial { recv_us: 0, bytes })
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::Sensor { .. })
+        ));
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::Sensor { .. })
+        ));
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Trigger {
+                side: Side::Left,
+                pressed: true,
+                t_ms: 2100
+            })
+        );
+
+        time::advance(std::time::Duration::from_millis(600)).await;
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Link {
+                state: LinkState::Stale
+            })
+        );
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Trigger {
+                side: Side::Left,
+                pressed: false,
+                t_ms: 2100
+            })
+        );
+
+        handle.commands.send(Command::Ping).await.unwrap();
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::DeviceStatus { .. })
+        ));
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::CalibrationStatus { .. })
+        ));
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Link {
+                state: LinkState::Stale
+            })
+        );
+
+        handle
+            .inputs
+            .send(Input::Link { connected: false })
+            .await
+            .unwrap();
+        let disc = handle.events.recv().await.unwrap();
+        assert_eq!(
+            serde_json::to_string(&disc).unwrap(),
+            r#"{"type":"Link","state":"Disconnected"}"#
+        );
+    }
+
+    #[test]
+    fn link_and_trigger_json_match_the_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"Link","state":"NeverConnected"}"#,
+            r#"{"type":"Link","state":"Connected"}"#,
+            r#"{"type":"Link","state":"Stale"}"#,
+            r#"{"type":"Link","state":"Disconnected"}"#,
+            r#"{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}"#,
+            r#"{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json));
         }
     }
 }

@@ -34,6 +34,9 @@ async fn receive(
                 continue;
             }
         };
+        if inputs.send(Input::Link { connected: true }).await.is_err() {
+            return Ok(());
+        }
         loop {
             let len = match stream.read(&mut bytes).await {
                 Ok(0) => break,
@@ -51,6 +54,9 @@ async fn receive(
                 return Ok(());
             }
         }
+        if inputs.send(Input::Link { connected: false }).await.is_err() {
+            return Ok(());
+        }
     }
 }
 
@@ -59,7 +65,7 @@ mod tests {
     use super::*;
     use main::{
         sensor::{encode, SensorFrame, VERSION},
-        Config, Event,
+        Config, Event, LinkState,
     };
     use std::time::Duration;
     use tokio::{io::AsyncWriteExt, net::TcpStream, time::timeout};
@@ -94,15 +100,60 @@ mod tests {
                     .collect();
                 let bytes: Vec<_> = frames.iter().flat_map(encode).collect();
                 stream.write_all(&bytes).await.unwrap();
+                assert_eq!(
+                    core.events.recv().await,
+                    Some(Event::Link {
+                        state: LinkState::Connected
+                    })
+                );
                 for expected in frames {
                     assert!(matches!(
                         core.events.recv().await,
                         Some(Event::Sensor { frame, .. }) if frame == expected
                     ));
                 }
+                drop(stream);
+                assert_eq!(
+                    core.events.recv().await,
+                    Some(Event::Link {
+                        state: LinkState::Disconnected
+                    })
+                );
             }
         })
         .await
         .expect("TCP input did not deliver the expected sensor events");
+    }
+
+    #[tokio::test]
+    async fn notifies_link_connected_and_disconnected() {
+        timeout(Duration::from_secs(5), async {
+            let mut core = main::spawn(Config {
+                database_url: "sqlite::memory:".into(),
+                ..Config::default()
+            })
+            .await
+            .unwrap();
+            core.events.recv().await.unwrap();
+            let address = start("127.0.0.1:0", core.inputs.clone(), Instant::now())
+                .await
+                .unwrap();
+            let stream = TcpStream::connect(address).await.unwrap();
+            assert_eq!(
+                core.events.recv().await,
+                Some(Event::Link {
+                    state: LinkState::Connected
+                })
+            );
+            drop(stream);
+            assert_eq!(
+                core.events.recv().await,
+                Some(Event::Link {
+                    state: LinkState::Disconnected
+                })
+            );
+        })
+        .await
+        .expect("TCP input did not deliver link state events");
     }
 }
