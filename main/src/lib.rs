@@ -232,7 +232,12 @@ async fn process_input(
         Input::Serial { bytes, .. } => {
             state.serial_inputs += 1;
             for frame in state.decoder.push(&bytes) {
-                if let Some(next) = state.link.on_frame(Instant::now()) {
+                // 四路都有效才算收到資料；一直收到壞包會照樣變成資料逾時。
+                let activity = frame
+                    .all_valid()
+                    .then(|| state.link.on_frame(Instant::now()))
+                    .flatten();
+                if let Some(next) = activity {
                     events
                         .send(Event::Link { state: next })
                         .await
@@ -245,7 +250,14 @@ async fn process_input(
                     .current
                     .as_ref()
                     .map_or([None; 4], |v| v.kg(&frame));
-                let triggers = state.trigger.push(&frame, kg);
+                let triggers = match kg {
+                    [Some(fl), Some(fr), Some(rl), Some(rr)]
+                        if [fl, fr, rl, rr].iter().all(|v| v.is_finite()) =>
+                    {
+                        state.trigger.push(&frame, [fl, fr, rl, rr])
+                    }
+                    _ => Vec::new(),
+                };
                 let event = Event::Sensor {
                     frame,
                     stats: state.decoder.stats().clone(),
@@ -605,7 +617,7 @@ mod tests {
 
         // 左側 42 kg（FL 18 + RL 24）、右側 18 kg（FR 8 + RR 10），左佔比 0.7
         let step_raw = [18000, 8000, 24000, 10000];
-        let bytes: Vec<_> = [2000u32, 2100]
+        let bytes: Vec<_> = [2000u32, 2050, 2100]
             .into_iter()
             .enumerate()
             .flat_map(|(i, ms)| {
@@ -623,14 +635,12 @@ mod tests {
             .send(Input::Serial { recv_us: 0, bytes })
             .await
             .unwrap();
-        assert!(matches!(
-            handle.events.recv().await,
-            Some(Event::Sensor { .. })
-        ));
-        assert!(matches!(
-            handle.events.recv().await,
-            Some(Event::Sensor { .. })
-        ));
+        for _ in 0..3 {
+            assert!(matches!(
+                handle.events.recv().await,
+                Some(Event::Sensor { .. })
+            ));
+        }
         assert_eq!(
             handle.events.recv().await,
             Some(Event::Trigger {
@@ -671,6 +681,49 @@ mod tests {
                 state: LinkState::Stale
             })
         );
+
+        // 有一路無效的包：只送 Sensor，不算收到資料（維持 Stale），也不判定踩踏
+        let frame_at = |seq: u16, ms: u32, valid_mask: u8| {
+            encode(&SensorFrame {
+                seq,
+                t_ms: [ms, ms + 1, ms + 2, ms + 3],
+                raw: step_raw,
+                valid_mask,
+                ..FRAME
+            })
+        };
+        let bytes: Vec<_> = (0..6u16)
+            .flat_map(|i| frame_at(200 + i, 3000 + u32::from(i) * 20, 0x07))
+            .collect();
+        handle
+            .inputs
+            .send(Input::Serial { recv_us: 0, bytes })
+            .await
+            .unwrap();
+        for _ in 0..6 {
+            assert!(matches!(
+                handle.events.recv().await,
+                Some(Event::Sensor { .. })
+            ));
+        }
+        handle
+            .inputs
+            .send(Input::Serial {
+                recv_us: 0,
+                bytes: frame_at(206, 3120, 15).to_vec(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            handle.events.recv().await,
+            Some(Event::Link {
+                state: LinkState::Connected
+            })
+        );
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::Sensor { .. })
+        ));
 
         handle
             .inputs

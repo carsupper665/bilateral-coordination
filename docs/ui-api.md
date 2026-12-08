@@ -19,8 +19,8 @@
 {"type":"Sensor","frame":{"version":1,"seq":10,"t_ms":[1000,1001,1002,1003],"raw":[-8,7,-1,0],"valid_mask":5},"stats":{"frames":1,"comm_errors":0,"missing_frames":0,"seq_resets":0,"discarded_bytes":0},"kg":[null,null,null,null]}
 ```
 
-- **Link** 受力資料來源的連線狀態改變時送一次，收到 Ping 時也會送出目前狀態。`state` 為 `"NeverConnected"`（從未連線）、`"Connected"`（已連線）、`"Stale"`（已連線但超過 500 ms 未收到有效封包）或 `"Disconnected"`（中斷）。範例：`{"type":"Link","state":"NeverConnected"}`、`{"type":"Link","state":"Connected"}`、`{"type":"Link","state":"Stale"}`、`{"type":"Link","state":"Disconnected"}`。
-- **Trigger** 左右腳踩下或放開成立時送一次（單側佔比 ≥ 0.65 持續 100 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 5 kg、資料逾時或連線中斷時，已踩下的一側送出放開；這種放開的 `t_ms` 是該側最後收到那一包的板子時間）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
+- **Link** 受力資料來源的連線狀態改變時送一次，收到 Ping 時也會送出目前狀態。`state` 為 `"NeverConnected"`（從未連線）、`"Connected"`（已連線）、`"Stale"`（已連線但超過 500 ms 未收到四路都有效的封包）或 `"Disconnected"`（中斷）。範例：`{"type":"Link","state":"NeverConnected"}`、`{"type":"Link","state":"Connected"}`、`{"type":"Link","state":"Stale"}`、`{"type":"Link","state":"Disconnected"}`。
+- **Trigger** 左右腳踩下或放開成立時送一次（只用四路都有效且已校正的封包判定；同一側兩筆可用資料相隔超過 60 ms 就重新計時；單側佔比 ≥ 0.65 持續 100 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 5 kg、資料逾時或連線中斷時，已踩下的一側送出放開；這種放開的 `t_ms` 是該側最後收到那一包的板子時間）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
 
 ## 校正錯誤
 

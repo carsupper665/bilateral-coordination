@@ -14,6 +14,12 @@ pub struct SensorFrame {
     pub valid_mask: u8,
 }
 
+impl SensorFrame {
+    pub fn all_valid(&self) -> bool {
+        self.valid_mask == CHANNEL_MASK
+    }
+}
+
 pub fn encode(frame: &SensorFrame) -> [u8; FRAME_LEN] {
     let mut packet = [0; FRAME_LEN];
     packet[..2].copy_from_slice(&SYNC);
@@ -309,8 +315,16 @@ mod tests {
     #[test]
     fn restart_stream_drops_partial_bytes_and_seq_origin() {
         let mut decoder = Decoder::new();
-        decoder.push(&encode(&SensorFrame { seq: 60000, ..EXAMPLE }));
-        decoder.push(&encode(&SensorFrame { seq: 60001, ..EXAMPLE })[..10]);
+        decoder.push(&encode(&SensorFrame {
+            seq: 60000,
+            ..EXAMPLE
+        }));
+        decoder.push(
+            &encode(&SensorFrame {
+                seq: 60001,
+                ..EXAMPLE
+            })[..10],
+        );
         decoder.restart_stream();
         decoder.push(&encode(&SensorFrame { seq: 0, ..EXAMPLE }));
         assert_eq!(

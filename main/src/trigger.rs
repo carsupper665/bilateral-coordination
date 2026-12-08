@@ -6,7 +6,8 @@ const PRESS_RATIO: f64 = 0.65;
 const RELEASE_RATIO: f64 = 0.55;
 const HOLD_MS: u32 = 100;
 const MIN_TOTAL_KG: f64 = 5.0;
-const ALL_VALID_MASK: u8 = 0x0F;
+// 同一側兩筆可用資料最多隔多久仍算連續；超過就重新計時。
+const MAX_GAP_MS: u32 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -23,6 +24,9 @@ struct SideState {
 
 impl SideState {
     fn update(&mut self, side: Side, ratio: f64, t_ms: u32) -> Option<(Side, bool, u32)> {
+        if t_ms.wrapping_sub(self.last_t_ms) > MAX_GAP_MS {
+            self.since = None;
+        }
         self.last_t_ms = t_ms;
         let active = if self.pressed {
             ratio <= RELEASE_RATIO
@@ -59,22 +63,12 @@ pub(crate) struct Trigger {
 }
 
 impl Trigger {
-    pub(crate) fn push(
-        &mut self,
-        frame: &SensorFrame,
-        kg: [Option<f64>; 4],
-    ) -> Vec<(Side, bool, u32)> {
-        let [Some(fl), Some(fr), Some(rl), Some(rr)] = kg else {
-            return Vec::new();
-        };
-        if frame.valid_mask & ALL_VALID_MASK != ALL_VALID_MASK
-            || !(fl.is_finite() && fr.is_finite() && rl.is_finite() && rr.is_finite())
-        {
-            return Vec::new();
-        }
+    /// 只收可用資料：四路都有效、都已校正、都是有限值（由核心過濾）。
+    pub(crate) fn push(&mut self, frame: &SensorFrame, kg: [f64; 4]) -> Vec<(Side, bool, u32)> {
+        let [fl, fr, rl, rr] = kg;
         let (left, right) = (fl + rl, fr + rr);
         let total = left + right;
-        if !total.is_finite() || total < MIN_TOTAL_KG {
+        if total < MIN_TOTAL_KG {
             self.left.last_t_ms = frame.t_ms[0];
             self.right.last_t_ms = frame.t_ms[1];
             return self.release_all();
@@ -105,7 +99,7 @@ impl Trigger {
 mod tests {
     use super::*;
 
-    fn sample(t_ms: u32, left_ratio: f64, total_kg: f64) -> (SensorFrame, [Option<f64>; 4]) {
+    fn sample(t_ms: u32, left_ratio: f64, total_kg: f64) -> (SensorFrame, [f64; 4]) {
         let (left, right) = (total_kg * left_ratio, total_kg * (1.0 - left_ratio));
         let frame = SensorFrame {
             version: 1,
@@ -117,27 +111,59 @@ mod tests {
                 t_ms.wrapping_add(3),
             ],
             raw: [0; 4],
-            valid_mask: ALL_VALID_MASK,
+            valid_mask: 0x0F,
         };
-        (
-            frame,
-            [
-                Some(left * 0.4),
-                Some(right * 0.4),
-                Some(left * 0.6),
-                Some(right * 0.6),
-            ],
-        )
+        (frame, [left * 0.4, right * 0.4, left * 0.6, right * 0.6])
     }
 
+    /// 依序送出各步；同一次呼叫裡兩步之間每 20 ms 補一包上一步的值，模擬連續資料流。
     fn feed(t: &mut Trigger, steps: &[(u32, f64, f64)]) -> Vec<(Side, bool, u32)> {
+        let mut out = Vec::new();
+        let mut prev: Option<(u32, f64, f64)> = None;
+        for &(ms, r, kg) in steps {
+            if let Some((mut at, pr, pkg)) = prev {
+                while ms.wrapping_sub(at) > 20 {
+                    at = at.wrapping_add(20);
+                    let (f, k) = sample(at, pr, pkg);
+                    out.extend(t.push(&f, k));
+                }
+            }
+            let (f, k) = sample(ms, r, kg);
+            out.extend(t.push(&f, k));
+            prev = Some((ms, r, kg));
+        }
+        out
+    }
+
+    fn feed_raw(t: &mut Trigger, steps: &[(u32, f64)]) -> Vec<(Side, bool, u32)> {
         steps
             .iter()
-            .flat_map(|&(ms, r, kg)| {
-                let (f, k) = sample(ms, r, kg);
+            .flat_map(|&(ms, r)| {
+                let (f, k) = sample(ms, r, 60.0);
                 t.push(&f, k)
             })
             .collect()
+    }
+
+    #[test]
+    fn tolerates_gaps_up_to_max_gap_and_restarts_after() {
+        let mut ok = Trigger::default();
+        assert_eq!(
+            feed_raw(&mut ok, &[(0, 0.7), (60, 0.7), (100, 0.7)]),
+            vec![(Side::Left, true, 100)]
+        );
+        let mut gap = Trigger::default();
+        assert!(feed_raw(&mut gap, &[(0, 0.7), (40, 0.7), (101, 0.7), (160, 0.7)]).is_empty());
+        assert_eq!(
+            feed_raw(&mut gap, &[(201, 0.7)]),
+            vec![(Side::Left, true, 201)]
+        );
+        // 放開也一樣要連續
+        assert!(feed_raw(&mut gap, &[(220, 0.5), (300, 0.5)]).is_empty());
+        assert_eq!(
+            feed_raw(&mut gap, &[(350, 0.5), (400, 0.5)]),
+            vec![(Side::Left, false, 400)]
+        );
     }
 
     #[test]
@@ -182,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn alternating_low_weight_invalid_and_wraparound() {
+    fn alternating_low_weight_and_wraparound() {
         let mut t = Trigger::default();
         assert_eq!(
             feed(
@@ -218,18 +244,16 @@ mod tests {
             ),
             vec![(Side::Left, true, 1100), (Side::Left, false, 1120)]
         );
-        let (mut f, mut kg) = sample(1200, 0.8, 60.0);
-        kg[3] = None;
-        assert!(t.push(&f, kg).is_empty());
-        f.t_ms = [1400; 4];
-        assert!(t.push(&f, kg).is_empty());
-        let (mut bad, full) = sample(1500, 0.8, 60.0);
-        bad.valid_mask = 0x07;
-        assert!(t.push(&bad, full).is_empty());
-        bad.t_ms = [1700; 4];
-        assert!(t.push(&bad, full).is_empty());
         assert_eq!(
-            feed(&mut t, &[(u32::MAX - 50, 0.7, 60.0), (50, 0.7, 60.0)]),
+            feed_raw(
+                &mut t,
+                &[
+                    (u32::MAX - 50, 0.7),
+                    (u32::MAX - 10, 0.7),
+                    (30, 0.7),
+                    (50, 0.7)
+                ]
+            ),
             vec![(Side::Left, true, 50)]
         );
     }
