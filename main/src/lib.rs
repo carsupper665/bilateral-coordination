@@ -216,6 +216,9 @@ async fn process_input(
 ) -> Result<(), ()> {
     match input {
         Input::Link { connected } => {
+            if connected {
+                state.decoder.restart_stream();
+            }
             if let Some(next) = state.link.on_link(connected, Instant::now()) {
                 events
                     .send(Event::Link { state: next })

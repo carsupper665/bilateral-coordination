@@ -6,7 +6,7 @@
 
 - 開啟畫面或需要刷新狀態時送 `{"type":"Ping"}`，核心依序送出 DeviceStatus、CalibrationStatus、Link。
 - 確認踏板空載後送 `{"type":"Tare"}`，一次取得四路零點。
-- 歸零後把已知重量的砝碼放在單一荷重元正上方，再送 `{"type":"Calibrate","channel":"FL","weight_kg":5.0}`。依序對 FL、FR、RL、RR 各做一次，每次等 CalibrationStatus 再移動砝碼。收樣期間保持負載穩定。
+- 歸零後把已知重量的砝碼放在單一荷重元正上方，再送 `{"type":"Calibrate","channel":"FL","weight_kg":5.0}`。依序對 FL、FR、RL、RR 各做一次，每次等到這次操作結束再移動砝碼。結束的判斷：CalibrationStatus 的 `current.version` 比送出前大（成功），或 `error` 不是 null（失敗）。收樣期間送 Ping 也會收到 CalibrationStatus，此時版本不變、`error` 為 null，不代表已完成。收樣期間保持負載穩定。
 
 ## 事件
 
@@ -20,7 +20,7 @@
 ```
 
 - **Link** 受力資料來源的連線狀態改變時送一次，收到 Ping 時也會送出目前狀態。`state` 為 `"NeverConnected"`（從未連線）、`"Connected"`（已連線）、`"Stale"`（已連線但超過 500 ms 未收到有效封包）或 `"Disconnected"`（中斷）。範例：`{"type":"Link","state":"NeverConnected"}`、`{"type":"Link","state":"Connected"}`、`{"type":"Link","state":"Stale"}`、`{"type":"Link","state":"Disconnected"}`。
-- **Trigger** 左右腳踩下或放開成立時送一次（單側佔比 ≥ 0.65 持續 100 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 5 kg、資料逾時或連線中斷時，已踩下的一側送出放開）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
+- **Trigger** 左右腳踩下或放開成立時送一次（單側佔比 ≥ 0.65 持續 100 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 5 kg、資料逾時或連線中斷時，已踩下的一側送出放開；這種放開的 `t_ms` 是該側最後收到那一包的板子時間）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
 
 ## 校正錯誤
 

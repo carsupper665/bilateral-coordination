@@ -104,6 +104,12 @@ impl Decoder {
         &self.stats
     }
 
+    /// 資料來源重新連上：丟掉上一條連線沒收完的位元組，下一包重新當序號起點。累計統計保留。
+    pub fn restart_stream(&mut self) {
+        self.discard_prefix(self.buffer.len());
+        self.last_seq = None;
+    }
+
     fn align(&mut self) {
         if self.buffer.starts_with(&SYNC) {
             return;
@@ -298,6 +304,23 @@ mod tests {
                 "sequence {first} -> {second}"
             );
         }
+    }
+
+    #[test]
+    fn restart_stream_drops_partial_bytes_and_seq_origin() {
+        let mut decoder = Decoder::new();
+        decoder.push(&encode(&SensorFrame { seq: 60000, ..EXAMPLE }));
+        decoder.push(&encode(&SensorFrame { seq: 60001, ..EXAMPLE })[..10]);
+        decoder.restart_stream();
+        decoder.push(&encode(&SensorFrame { seq: 0, ..EXAMPLE }));
+        assert_eq!(
+            decoder.stats(),
+            &DecodeStats {
+                frames: 2,
+                discarded_bytes: 10,
+                ..DecodeStats::default()
+            }
+        );
     }
 
     #[test]
