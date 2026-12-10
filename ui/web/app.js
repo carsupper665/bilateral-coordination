@@ -6,6 +6,7 @@ import { initResult } from "./pages/result.js";
 import { initPro } from "./pages/pro.js";
 import { initHistory } from "./pages/history.js";
 import { initLeaderboard } from "./pages/leaderboard.js";
+import { initAi } from "./pages/ai.js";
 
 const LINK_LABELS = {
   NeverConnected: "未連線",
@@ -36,11 +37,30 @@ const state = {
   gameActive: false,
   historyUser: "",
   leaderboardSettings: null,
+  staffId: localStorage.getItem("bilateral.staff_id") ?? "",
 };
+const STAFF_STORAGE_KEY = "bilateral.staff_id";
 
 const coreListeners = [];
 const previewListeners = [];
 const pageListeners = [];
+const staffListeners = [];
+const staffSelect = document.querySelector("#status-staff");
+
+// 目前登入者（不驗密碼，只決定 AI 摘要能查哪些使用者）。
+function renderStaff(items) {
+  const options = [new Option("登入者：—", ""), ...items.map((s) => new Option(`登入者：${s.name}`, s.staff_id))];
+  staffSelect.replaceChildren(...options);
+  if (!items.some((s) => s.staff_id === state.staffId)) setStaff(items[0]?.staff_id ?? "");
+  staffSelect.value = state.staffId;
+}
+
+function setStaff(id) {
+  state.staffId = id;
+  try { localStorage.setItem(STAFF_STORAGE_KEY, id); } catch {}
+  for (const fn of staffListeners) fn(id);
+}
+staffSelect.addEventListener("change", () => setStaff(staffSelect.value));
 
 const statusUser = document.querySelector("#status-user");
 const statusMode = document.querySelector("#status-mode");
@@ -116,6 +136,8 @@ function handleCoreEvent(payload) {
     state.calibrationStatus = payload;
   } else if (payload.type === "Sensor") {
     state.lastSensor = payload;
+  } else if (payload.type === "Staff") {
+    renderStaff(payload.items);
   } else if (payload.type === "Trigger" && (payload.side === "Left" || payload.side === "Right")) {
     state.pressed[payload.side] = Boolean(payload.pressed);
   }
@@ -151,6 +173,7 @@ const app = {
   onCoreEvent: (fn) => coreListeners.push(fn),
   onCameraPreview: (fn) => previewListeners.push(fn),
   onPageChange: (fn) => pageListeners.push(fn),
+  onStaffChange: (fn) => staffListeners.push(fn),
 };
 
 document.querySelector("#brand-home").addEventListener("click", () => goTo("home"));
@@ -166,6 +189,7 @@ initResult(app);
 initPro(app);
 initHistory(app);
 initLeaderboard(app);
+initAi(app);
 renderStatusBar();
 
 async function bootstrap() {
@@ -177,6 +201,7 @@ async function bootstrap() {
   });
   await sendCommand({ type: "Ping" });
   await sendCommand({ type: "ListUsers" });
+  await sendCommand({ type: "ListStaff" });
 }
 
 bootstrap().catch((error) => {

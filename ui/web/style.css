@@ -154,3 +154,8 @@ button:not(:disabled) { cursor: pointer; }
 #lightball-guard-competition .pose-overlay { object-fit: contain; }
 #lightball-guard-competition .serial-row select { flex: 1 1 160px; width: auto; }
 #lightball-guard-competition #dev-serial-status { font-weight: 400; }
+#lightball-guard-competition textarea { font: inherit; color: inherit; padding: 8px 10px; width: 100%; background: var(--paper); border: 1px solid var(--line); border-radius: 9px; resize: vertical; }
+#lightball-guard-competition input[type="checkbox"] { width: auto; min-height: 0; }
+#lightball-guard-competition .account select { width: auto; min-height: 0; padding: 2px 8px; border-radius: 8px; }
+#lightball-guard-competition .list li label { display: flex; gap: 8px; align-items: center; font-weight: 400; }
+#lightball-guard-competition #ai-reviews li span, #lightball-guard-competition #ai-original { display: block; width: 100%; white-space: pre-wrap; }

@@ -17,8 +17,10 @@
         <button type="button" data-nav="game">遊戲</button>
         <button type="button" data-nav="pro">專業檢視</button>
         <button type="button" data-nav="history">歷史</button>
+        <button type="button" data-nav="ai">AI 摘要</button>
       </nav>
       <div class="account" aria-live="polite">
+        <select id="status-staff" aria-label="目前登入者"><option value="">登入者：—</option></select>
         <span id="status-user" class="status-pill" hidden></span>
         <span id="status-mode" class="status-pill" hidden></span>
         <span id="status-link" class="status-pill">踏板：未連線</span>
@@ -356,6 +358,77 @@
         </table>
         <p id="his-empty" class="small">請選擇條件後按「查詢」。</p>
         <div id="his-comparison" class="box comparison stack" hidden></div>
+      </div>
+    </section>
+
+    <section class="screen" data-screen="ai" hidden>
+      <div class="stack">
+        <p class="box sun">草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷</p>
+        <h2>AI 摘要</h2>
+        <div class="split">
+          <div class="stack">
+            <label class="field-label" for="ai-user">
+              使用者代號（只列目前登入者有授權的）
+              <select id="ai-user"></select>
+            </label>
+            <div class="field-label">
+              <span>場次（可勾多場；都不勾就用下面的日期區間）</span>
+              <ul class="list" id="ai-sessions"></ul>
+              <p id="ai-sessions-empty" class="small">請先選使用者。</p>
+            </div>
+            <div class="row">
+              <label class="field-label" for="ai-from">起日<input id="ai-from" type="date"></label>
+              <label class="field-label" for="ai-to">迄日<input id="ai-to" type="date"></label>
+            </div>
+            <label class="field-label" for="ai-question">
+              問題
+              <textarea id="ai-question" rows="3">請整理這兩次的命中題數、首次選對和左右反應時間，並指出缺少的資料</textarea>
+            </label>
+            <button type="button" id="ai-generate" class="action primary">產生摘要</button>
+            <div id="ai-pending" class="stack" hidden>
+              <p class="small">產生中…可以先去其他頁，好了會顯示在這裡。</p>
+              <div class="meter"><span id="ai-meter" style="width:0%"></span></div>
+            </div>
+            <p id="ai-error" class="error" hidden></p>
+            <h3>已保存草稿</h3>
+            <ul class="list" id="ai-drafts"></ul>
+            <p id="ai-drafts-empty" class="small">還沒有草稿。</p>
+          </div>
+          <div class="stack" id="ai-result" hidden>
+            <div class="box stack">
+              <h3>使用範圍</h3>
+              <div id="ai-used" class="row"></div>
+            </div>
+            <div class="box stack">
+              <h3>摘要草稿</h3>
+              <p id="ai-meta" class="small"></p>
+              <textarea id="ai-text" rows="12" aria-label="摘要草稿"></textarea>
+            </div>
+            <div class="box stack">
+              <h3>引用</h3>
+              <table class="pose-table">
+                <thead><tr><th>指標</th><th>數值</th><th>單位</th><th>來源場次</th><th>完成題數</th></tr></thead>
+                <tbody id="ai-facts"></tbody>
+              </table>
+            </div>
+            <div class="box stack">
+              <h3>資料限制</h3>
+              <ul class="list" id="ai-limits"></ul>
+            </div>
+            <div class="stack">
+              <div class="row">
+                <button type="button" id="ai-approve" class="action primary">確認</button>
+                <button type="button" id="ai-save" class="action">只存修改</button>
+              </div>
+              <p id="ai-status" class="small"></p>
+              <ul class="list" id="ai-reviews"></ul>
+              <details id="ai-original-box" hidden>
+                <summary>原稿</summary>
+                <p id="ai-original" class="small"></p>
+              </details>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
