@@ -1,4 +1,4 @@
-use main::Input;
+use main::{Input, Source};
 use std::{io, net::SocketAddr, time::Instant};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 
@@ -34,7 +34,7 @@ async fn receive(
                 continue;
             }
         };
-        if inputs.send(Input::Link { connected: true }).await.is_err() {
+        if inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.is_err() {
             return Ok(());
         }
         loop {
@@ -54,7 +54,7 @@ async fn receive(
                 return Ok(());
             }
         }
-        if inputs.send(Input::Link { connected: false }).await.is_err() {
+        if inputs.send(Input::Link { connected: false, source: Source::Simulated }).await.is_err() {
             return Ok(());
         }
     }
@@ -103,7 +103,8 @@ mod tests {
                 assert_eq!(
                     core.events.recv().await,
                     Some(Event::Link {
-                        state: LinkState::Connected
+                        state: LinkState::Connected,
+                        source: Some(Source::Simulated),
                     })
                 );
                 for expected in frames {
@@ -116,7 +117,8 @@ mod tests {
                 assert_eq!(
                     core.events.recv().await,
                     Some(Event::Link {
-                        state: LinkState::Disconnected
+                        state: LinkState::Disconnected,
+                        source: Some(Source::Simulated),
                     })
                 );
             }
@@ -142,15 +144,17 @@ mod tests {
             assert_eq!(
                 core.events.recv().await,
                 Some(Event::Link {
-                    state: LinkState::Connected
-                })
+                        state: LinkState::Connected,
+                        source: Some(Source::Simulated),
+                    })
             );
             drop(stream);
             assert_eq!(
                 core.events.recv().await,
                 Some(Event::Link {
-                    state: LinkState::Disconnected
-                })
+                        state: LinkState::Disconnected,
+                        source: Some(Source::Simulated),
+                    })
             );
         })
         .await

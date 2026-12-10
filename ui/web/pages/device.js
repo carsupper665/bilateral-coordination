@@ -1,7 +1,6 @@
+import { drawPose, packetIntegrity, readPoseColors } from "../shared.js";
+
 const POSE_FRESH_MS = 1000;
-const CONF_THRESHOLD = 0.5;
-const LEFT_JOINTS = new Set([11, 13, 15]);
-const RIGHT_JOINTS = new Set([12, 14, 16]);
 const LINK_LABELS = {
   NeverConnected: "未連線",
   Connected: "已連線",
@@ -35,7 +34,6 @@ export function initDevice(app) {
   const camIdle = document.querySelector("#dev-cam-idle");
   const camImg = document.querySelector("#dev-cam-photo");
   const canvas = document.querySelector("#dev-pose-canvas");
-  const ctx = canvas.getContext("2d");
   const tareBtn = document.querySelector("#dev-tare-btn");
   const goCalBtn = document.querySelector("#dev-go-cal");
   const startBtn = document.querySelector("#dev-start-game");
@@ -46,46 +44,12 @@ export function initDevice(app) {
   let awaitingStart = false;
 
   function refreshPalette() {
-    colors = {
-      left: getComputedStyle(balanceLeft).backgroundColor,
-      right: getComputedStyle(balanceRight).backgroundColor,
-      other: getComputedStyle(startBtn).backgroundColor,
-    };
-    drawPose();
+    colors = readPoseColors(balanceLeft, balanceRight, startBtn);
+    redrawPose();
   }
 
-  function drawPose() {
-    const pose = app.state.lastPose;
-    if (!pose || !pose.keypoints) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      return;
-    }
-    if (canvas.width !== pose.width || canvas.height !== pose.height) {
-      canvas.width = pose.width;
-      canvas.height = pose.height;
-    }
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    if (!colors.other) refreshPalette();
-
-    for (let i = 0; i < pose.keypoints.length; i += 1) {
-      const [x, y, conf] = pose.keypoints[i];
-      const color = LEFT_JOINTS.has(i)
-        ? colors.left
-        : RIGHT_JOINTS.has(i)
-          ? colors.right
-          : colors.other;
-      const radius = LEFT_JOINTS.has(i) || RIGHT_JOINTS.has(i) ? 6 : 4.5;
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      if (conf >= CONF_THRESHOLD) {
-        ctx.fillStyle = color;
-        ctx.fill();
-      } else {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 2.2;
-        ctx.stroke();
-      }
-    }
+  function redrawPose() {
+    drawPose(canvas, app.state.lastPose, colors);
   }
 
   function updateStartButton() {
@@ -127,9 +91,7 @@ export function initDevice(app) {
       }
     }
 
-    const stats = sensor?.stats;
-    const denom = stats ? stats.frames + stats.missing_frames : 0;
-    integrityEl.textContent = denom > 0 ? `${((stats.frames / denom) * 100).toFixed(1)}%` : "—";
+    integrityEl.textContent = packetIntegrity(sensor?.stats);
 
     const leftOn = connected && app.state.pressed.Left;
     const rightOn = connected && app.state.pressed.Right;
@@ -198,7 +160,7 @@ export function initDevice(app) {
       renderSensorAndLink();
     } else if (ev.type === "Pose" || ev.type === "DeviceStatus") {
       renderCameraCaption();
-      if (ev.type === "Pose") drawPose();
+      if (ev.type === "Pose") redrawPose();
     } else if (ev.type === "CalibrationStatus" && tareBaseVersion !== null) {
       const nextVer = ev.current?.version ?? 0;
       if (ev.error !== null) {

@@ -1,5 +1,11 @@
 const BADGE_DEFS = [
   {
+    id: "GardenRookie",
+    name: "花園新手",
+    icon: "assets/star.svg",
+    rule: "完成第一場練習",
+  },
+  {
     id: "SharpGuard",
     name: "神準守護員",
     icon: "assets/badge-sharp.svg",
@@ -14,6 +20,7 @@ const BADGE_DEFS = [
 ];
 
 const SIDE_LABELS = { Left: "左側", Right: "右側" };
+const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
 const ABORT_LABELS = { Manual: "手動結束" };
 
 export function initResult(app) {
@@ -33,6 +40,46 @@ export function initResult(app) {
   const errorEl = document.querySelector("#res-error");
   const playAgainBtn = document.querySelector("#res-play-again");
   const goHomeBtn = document.querySelector("#res-go-home");
+  const goHistoryBtn = document.querySelector("#res-go-history");
+  const goLeaderboardBtn = document.querySelector("#res-go-leaderboard");
+  const bestEl = document.querySelector("#res-best-text");
+  const goalHintEl = document.querySelector("#res-goal-hint");
+  const goalWrap = document.querySelector("#res-goal-badges");
+  let goalBadge = null;
+
+  function renderGoalBadges() {
+    goalWrap.textContent = "";
+    for (const b of BADGE_DEFS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "action tile";
+      btn.setAttribute("aria-pressed", String(b.id === goalBadge));
+      btn.append(b.name);
+      const rule = document.createElement("span");
+      rule.textContent = b.id === goalBadge ? `目前的目標・${b.rule}` : b.rule;
+      btn.appendChild(rule);
+      btn.addEventListener("click", () => {
+        const userId = app.state.lastSessionResult?.user_id;
+        if (userId) {
+          app.sendCommand({ type: "SetGoalBadge", user_id: userId, badge: b.id }).catch(() => {});
+        }
+      });
+      goalWrap.appendChild(btn);
+    }
+  }
+
+  function loadExtras(res) {
+    goalBadge = null;
+    goalHintEl.textContent = "";
+    renderGoalBadges();
+    app.sendCommand({ type: "GetGoalBadge", user_id: res.user_id }).catch(() => {});
+    if (res.status === "Completed") {
+      bestEl.textContent = "查詢中…";
+      app.sendCommand({ type: "GetPersonalBest", session_id: res.session_id }).catch(() => {});
+    } else {
+      bestEl.textContent = "提前結束的場次不比較。";
+    }
+  }
 
   function formatRt(ms, n) {
     if (ms === null || ms === undefined) return "—";
@@ -57,7 +104,7 @@ export function initResult(app) {
         ? `題數制（${res.trials} 題）`
         : `計時制（${Math.round((res.duration_ms ?? 0) / 1000)} 秒）`;
     const ansSec = Number((res.answer_ms / 1000).toFixed(1));
-    settingsEl.textContent = `難度：${diffText}｜局長：${fmtText}｜作答秒數：${ansSec} 秒｜資料來源：—｜校正版本：—`;
+    settingsEl.textContent = `難度：${diffText}｜局長：${fmtText}｜作答秒數：${ansSec} 秒｜資料來源：${SOURCE_LABELS[res.source] ?? "—"}｜校正版本：${res.calibration_version === null ? "—" : `v${res.calibration_version}`}`;
 
     hitsEl.textContent = String(res.hits);
     firstTryEl.textContent = String(res.first_try);
@@ -70,7 +117,7 @@ export function initResult(app) {
 
     const earned = new Set(res.badges ?? []);
     if (earned.size === 0) {
-      const nextChallenge = BADGE_DEFS[0];
+      const nextChallenge = BADGE_DEFS.find((b) => b.id !== "GardenRookie");
       badgeHintEl.textContent = `下一局可挑戰「${nextChallenge.name}」（${nextChallenge.rule}）`;
     } else {
       badgeHintEl.textContent = `本局獲得 ${earned.size} 枚徽章`;
@@ -95,6 +142,8 @@ export function initResult(app) {
       box.append(img, textWrap);
       badgesWrap.appendChild(box);
     }
+
+    loadExtras(res);
 
     trialsBody.textContent = "";
     const trials = app.state.trialResults;
@@ -141,12 +190,36 @@ export function initResult(app) {
   });
 
   goHomeBtn.addEventListener("click", () => app.goTo("home"));
+  goLeaderboardBtn.addEventListener("click", () => {
+    const res = app.state.lastSessionResult;
+    if (!res) return;
+    const { difficulty, format, trials, duration_ms, answer_ms } = res;
+    app.state.leaderboardSettings = { difficulty, format, trials, duration_ms, answer_ms };
+    app.goTo("leaderboard");
+  });
+  goHistoryBtn.addEventListener("click", () => {
+    app.state.historyUser = app.state.lastSessionResult?.user_id ?? "";
+    app.goTo("history");
+  });
 
   app.onPageChange((page) => {
     if (page === "result") renderResult();
   });
 
   app.onCoreEvent((ev) => {
+    const res = app.state.lastSessionResult;
+    if (ev.type === "PersonalBest" && res && ev.session_id === res.session_id) {
+      bestEl.textContent = ev.best
+        ? `上次最佳命中 ${ev.best.hits} 題、首次選對 ${ev.best.first_try} 題；這次命中 ${res.hits} 題、首次選對 ${res.first_try} 題。`
+        : "這是第一筆紀錄。";
+    } else if (ev.type === "GoalBadge" && res && ev.user_id === res.user_id) {
+      goalBadge = ev.badge;
+      goalHintEl.textContent = ev.badge ? "" : "還沒有選目標，點一個徽章當下一個目標。";
+      renderGoalBadges();
+    } else if (ev.type === "QueryError" && ["GetPersonalBest", "GetGoalBadge", "SetGoalBadge"].includes(ev.request)) {
+      if (ev.request === "GetPersonalBest") bestEl.textContent = `無法取得比較資料：${ev.error}`;
+      else goalHintEl.textContent = ev.error;
+    }
     if (ev.type === "GameError" && app.state.page === "result") {
       errorEl.textContent = ev.error;
       errorEl.hidden = false;

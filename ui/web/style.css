@@ -146,3 +146,9 @@ button:not(:disabled) { cursor: pointer; }
   #lightball-guard-competition .lightball { animation: none; }
 }
 #lightball-guard-competition .badge-icon { width: 32px; height: 32px; flex: 0 0 32px; }
+#lightball-guard-competition .list li .plain { width: 100%; text-align: start; min-height: 44px; }
+#lightball-guard-competition .pose-table tr[data-session] { cursor: pointer; }
+#lightball-guard-competition .pose-table tr[data-session]:hover, #lightball-guard-competition .pose-table tr[data-session]:focus-visible { background: var(--sun); }
+#lightball-guard-competition .comparison canvas { display: block; width: 100%; height: auto; }
+#lightball-guard-competition .camera-stage .camera-photo { width: auto; max-width: 100%; max-height: 50vh; margin: 0 auto; }
+#lightball-guard-competition .pose-overlay { object-fit: contain; }

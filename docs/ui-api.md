@@ -10,6 +10,14 @@
 - 開始一局「光球守護」送 `StartGame`：`difficulty` 為 `"Basic"` 或 `"Advanced"`，`format` 為 `"Trials"`（題數制，`trials` 2～50 且為偶數，預設 10，`duration_ms` 必須為 `null`）或 `"Timed"`（計時制，`duration_ms` 10000～300000，預設 30000，`trials` 必須為 `null`）；`answer_ms` 範圍 1000～15000，`null` 時初階預設 6000、進階預設 4000。開局參數或前置條件不符時回 `GameError`。範例：`{"type":"StartGame","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":null}`、`{"type":"StartGame","user_id":"K01","difficulty":"Advanced","format":"Timed","trials":null,"duration_ms":30000,"answer_ms":4000}`。
 - 遊戲控制：手動暫停送 `{"type":"PauseGame"}`、確認續玩／繼續送 `{"type":"ResumeGame"}`（僅在 `resumable` 為 `true` 時接受）、提前結束送 `{"type":"EndGame"}`。不合時機送出時皆以 `GameError` 回應。
 
+- 紀錄與查詢（資料存在本機 SQLite，使用者代號只能新增、不能改或刪；場次與逐題明細寫入後不修改）。使用者代號只准英數、底線、連字號，1 到 32 字，重複回 `QueryError`。查詢失敗一律回 `{"type":"QueryError","request":"<指令名>","error":"…"}`，不會回 `GameError`。
+  - `ListUsers` 回 `Users`；`AddUser` 新增後回 `Users`（含新代號）。開局的 `user_id` 必須已存在，否則回 `GameError`。
+  - `QuerySessions` 依代號查場次，`from_ms`、`to_ms`（開局時間，含頭含尾）、`difficulty`、`format` 可為 `null`，回 `Sessions`，依開始時間新到舊。
+  - `GetSession` 回 `SessionDetail`（結算與逐題明細）；`CompareSessions` 回 `Comparable`，依「相同設定」分組，每組依開始時間舊到新。「相同設定」指難度、局長、題數、整局秒數、作答秒數五項都相同（`null` 與 `null` 視為相同），包含提前結束的場次，由 `status` 區分。
+  - `GetPersonalBest` 回 `PersonalBest`：同一使用者、相同設定、已完成的場次中（不含這場本身）成績最好的一場，沒有時 `best` 為 `null`。`GetLeaderboard` 回 `Leaderboard`：每位使用者只列相同設定下最好的已完成場次。成績最好的排法：先比命中，再比首次選對；兩項都相同並列同名次（例如 1、1、3），並列時依開始時間舊到新；提前結束的場次不參加。
+  - `GetGoalBadge`、`SetGoalBadge` 讀寫孩子選的下一個目標徽章（`"GardenRookie"`、`"SharpGuard"`、`"SideCaptain"` 或 `null`），每位使用者一個，可覆蓋，回 `GoalBadge`。
+  - 指令範例：`{"type":"ListUsers"}`、`{"type":"AddUser","user_id":"K01"}`、`{"type":"QuerySessions","user_id":"K01","from_ms":1700000000000,"to_ms":null,"difficulty":"Basic","format":null}`、`{"type":"GetSession","session_id":"S1700000000000"}`、`{"type":"CompareSessions","user_id":"K01","difficulty":null,"format":"Trials"}`、`{"type":"GetPersonalBest","session_id":"S1700000000000"}`、`{"type":"GetLeaderboard","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000}`、`{"type":"GetGoalBadge","user_id":"K01"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":"SharpGuard"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":null}`。
+
 ## 事件
 
 - **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數、相機幀數、姿態推論完成數、被新幀覆蓋丟棄的相機幀數，以及姿態模型載入或推論失敗的最後一個錯誤。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}`；未載入模型時例如 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型"}`。
@@ -34,7 +42,7 @@
 {"type":"Sensor","frame":{"version":1,"seq":10,"t_ms":[1000,1001,1002,1003],"raw":[18000,8000,24000,10000],"valid_mask":15},"stats":{"frames":1,"comm_errors":0,"missing_frames":0,"seq_resets":0,"discarded_bytes":0},"kg":[18.0,8.0,24.0,10.0],"left_share":0.7}
 ```
 
-- **Link** 受力資料來源的連線狀態改變時送一次，收到 Ping 時也會送出目前狀態。`state` 為 `"NeverConnected"`（從未連線）、`"Connected"`（已連線）、`"Stale"`（已連線但超過 500 ms 未收到四路都有效的封包）或 `"Disconnected"`（中斷）。範例：`{"type":"Link","state":"NeverConnected"}`、`{"type":"Link","state":"Connected"}`、`{"type":"Link","state":"Stale"}`、`{"type":"Link","state":"Disconnected"}`。
+- **Link** 受力資料來源的連線狀態改變時送一次，收到 Ping 時也會送出目前狀態。`source` 為資料來源 `"Simulated"`（模擬，假板子）或 `"Device"`（實機），尚未收到任何來源通知時為 `null`。`state` 為 `"NeverConnected"`（從未連線）、`"Connected"`（已連線）、`"Stale"`（已連線但超過 500 ms 未收到四路都有效的封包）或 `"Disconnected"`（中斷）。範例：`{"type":"Link","state":"NeverConnected","source":null}`、`{"type":"Link","state":"Connected","source":"Simulated"}`、`{"type":"Link","state":"Connected","source":"Device"}`、`{"type":"Link","state":"Stale","source":"Simulated"}`、`{"type":"Link","state":"Disconnected","source":"Device"}`。
 - **Trigger** 左右腳踩下或放開成立時送一次（只用四路都有效且已校正的封包判定；同一側兩筆可用資料相隔超過 60 ms 就重新計時；單側佔比 ≥ 0.65 持續 100 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 5 kg、資料逾時或連線中斷時，已踩下的一側送出放開；這種放開的 `t_ms` 是該側最後收到那一包的板子時間）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
 - **camera-preview**（由 `ui` 直接以 Tauri 事件 `"camera-preview"` 送出，非 `"core-event"`）每秒最多送 15 張，payload 為單張相機 JPEG 的標準 Base64 字串（不含 `data:image/jpeg;base64,` 前綴，不帶 `frame_id`，只供畫面即時顯示、不保存）。網頁以 `listen("camera-preview", ({ payload }) => …)` 接收後轉成 `data:image/jpeg;base64,${payload}` 顯示。
 - **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"踏板未連線"}`。
@@ -61,10 +69,58 @@
 {"type":"TrialResult","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"hit":true,"first_try":true,"wrong_shots":0,"first_side":"Left","prompt_at_ms":0,"first_at_ms":420,"reaction_ms":420}
 ```
 
-- **SessionResult** 整局結束（正常完成 `"Completed"` 或提前結束 `"Aborted"`）時送一次。平均反應時間 `rt_left_ms`、`rt_right_ms` 只統計首次選對的題，無資料時為 `null`；徽章目前有 `"SharpGuard"`（連續 3 題首次選對）與 `"SideCaptain"`（左右各命中至少 3 題）。
+- **SessionResult** 整局結束（正常完成 `"Completed"` 或提前結束 `"Aborted"`）時送一次。平均反應時間 `rt_left_ms`、`rt_right_ms` 只統計首次選對的題，無資料時為 `null`；`started_at_ms` 為開局的 Unix 毫秒時間，`source` 為開局當下的資料來源，`calibration_version` 為開局當下使用的校正版本；徽章目前有 `"SharpGuard"`（連續 3 題首次選對）與 `"SideCaptain"`（左右各命中至少 3 題）。
 
 ```json
-{"type":"SessionResult","session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"]}
+{"type":"SessionResult","session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}
+```
+
+- **Users**、**Sessions**、**SessionDetail**、**Comparable**、**PersonalBest**、**Leaderboard**、**GoalBadge** 是上面各查詢指令的回應，`SessionResult` 欄位同上。遊戲結束時核心先寫入資料庫再送 `SessionResult`；這位使用者第一場完成的場次會在 `badges` 加 `"GardenRookie"`。
+- **QueryError** 查詢或寫入失敗時送出，`request` 為指令名；遊戲結束寫入失敗時為 `"SaveSession"`，此時 `SessionResult` 照常送出（不含 `"GardenRookie"`），只是沒有存下來。
+
+
+```json
+{"type":"Users","user_ids":["K01","K02"]}
+```
+
+```json
+{"type":"Sessions","items":[{"session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}]}
+```
+
+```json
+{"type":"Sessions","items":[]}
+```
+
+```json
+{"type":"SessionDetail","result":{"session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3},"trials":[{"session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"hit":true,"first_try":true,"wrong_shots":0,"first_side":"Left","prompt_at_ms":0,"first_at_ms":420,"reaction_ms":420}]}
+```
+
+```json
+{"type":"Comparable","groups":[{"difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"items":[{"session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}]}]}
+```
+
+```json
+{"type":"PersonalBest","session_id":"S1700000000000","best":{"session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}}
+```
+
+```json
+{"type":"PersonalBest","session_id":"S1700000000000","best":null}
+```
+
+```json
+{"type":"Leaderboard","items":[{"rank":1,"user_id":"K01","result":{"session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}}]}
+```
+
+```json
+{"type":"GoalBadge","user_id":"K01","badge":"SharpGuard"}
+```
+
+```json
+{"type":"GoalBadge","user_id":"K01","badge":null}
+```
+
+```json
+{"type":"QueryError","request":"SaveSession","error":"無法儲存場次"}
 ```
 
 ## 校正錯誤

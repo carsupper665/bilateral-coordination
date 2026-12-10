@@ -20,6 +20,8 @@ use pose::PoseEngine;
 pub use pose::PoseQuality;
 use sensor::{DecodeStats, Decoder, SensorFrame};
 use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+pub use store::{ComparableGroup, LeaderboardEntry};
 use std::{
     path::PathBuf,
     sync::{mpsc::{sync_channel, SyncSender, TrySendError}, Arc, Mutex},
@@ -34,11 +36,18 @@ const POSE_READY_WINDOW: Duration = Duration::from_secs(1);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+/// 受力資料的來源：模擬（假板子）或實機。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    Simulated,
+    Device,
+}
+
 /// Timestamps are microseconds elapsed from the process's monotonic clock origin.
 pub enum Input {
     Serial { recv_us: u64, bytes: Vec<u8> },
     CameraFrame { capture_us: u64, jpeg: Vec<u8> },
-    Link { connected: bool },
+    Link { connected: bool, source: Source },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -54,6 +63,21 @@ pub enum Command {
     PauseGame,
     ResumeGame,
     EndGame,
+    ListUsers,
+    AddUser { user_id: String },
+    QuerySessions {
+        user_id: String, from_ms: Option<i64>, to_ms: Option<i64>,
+        difficulty: Option<Difficulty>, format: Option<Format>,
+    },
+    GetSession { session_id: String },
+    CompareSessions { user_id: String, difficulty: Option<Difficulty>, format: Option<Format> },
+    GetPersonalBest { session_id: String },
+    GetLeaderboard {
+        difficulty: Difficulty, format: Format,
+        trials: Option<u32>, duration_ms: Option<u32>, answer_ms: u32,
+    },
+    GetGoalBadge { user_id: String },
+    SetGoalBadge { user_id: String, badge: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,6 +105,7 @@ pub enum Event {
     },
     Link {
         state: LinkState,
+        source: Option<Source>,
     },
     Trigger {
         side: Side,
@@ -107,6 +132,14 @@ pub enum Event {
     TrialResult(TrialResult),
     SessionResult(SessionResult),
     GameError { error: String },
+    Users { user_ids: Vec<String> },
+    Sessions { items: Vec<SessionResult> },
+    SessionDetail { result: SessionResult, trials: Vec<TrialResult> },
+    Comparable { groups: Vec<ComparableGroup> },
+    PersonalBest { session_id: String, best: Option<SessionResult> },
+    Leaderboard { items: Vec<LeaderboardEntry> },
+    GoalBadge { user_id: String, badge: Option<String> },
+    QueryError { request: String, error: String },
 }
 
 pub struct Handle {
@@ -116,8 +149,8 @@ pub struct Handle {
 }
 
 pub async fn spawn(config: Config) -> Result<Handle, Error> {
-    let mut db = store::connect(&config.database_url, config.debug).await?;
-    let current = store::latest(&mut db).await?;
+    let db = store::connect(&config.database_url, config.debug).await?;
+    let current = store::latest(&db).await?;
     let mut calibration = CalibrationState {
         db,
         current,
@@ -134,7 +167,7 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
 
     event_tx.send(calibration.status(None)).await?;
     tokio::spawn(async move {
-        let mut state = StreamState::new(pose_worker, pose_error);
+        let mut state = StreamState::new(pose_worker, pose_error, calibration.db.clone());
         loop {
             let deadline = calibration.active.as_ref().map(|(_, deadline)| *deadline);
             let stale_deadline = state.link.deadline();
@@ -151,7 +184,7 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                     let now = Instant::now();
                     if let Some(next) = state.link.check_stale(now) {
                         let released = state.trigger.release_all();
-                        if event_tx.send(Event::Link { state: next }).await.is_err()
+                        if event_tx.send(Event::Link { state: next, source: state.source }).await.is_err()
                             || step_game(&mut state, &event_tx, now, GameInput::Link(next)).await.is_err()
                             || apply_triggers(&mut state, &event_tx, now, released).await.is_err()
                         {
@@ -194,7 +227,7 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                 _ = event_tx.closed() => break,
             }
         }
-        let _ = sqlx::Connection::close(calibration.db).await;
+        calibration.db.close().await;
     });
 
     Ok(Handle {
@@ -205,7 +238,7 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
 }
 
 struct CalibrationState {
-    db: sqlx::SqliteConnection,
+    db: sqlx::SqlitePool,
     current: Option<Calibration>,
     active: Option<(Sampling, Instant)>,
 }
@@ -227,7 +260,7 @@ impl CalibrationState {
         };
         let error = match result {
             Ok(None) => return None,
-            Ok(Some(mut next)) => match store::append(&mut self.db, &mut next).await {
+            Ok(Some(mut next)) => match store::append(&self.db, &mut next).await {
                 Ok(()) => {
                     self.current = Some(next);
                     None
@@ -242,6 +275,7 @@ impl CalibrationState {
 }
 
 struct StreamState {
+    db: SqlitePool,
     origin: Instant,
     decoder: Decoder,
     serial_inputs: u64,
@@ -252,15 +286,126 @@ struct StreamState {
     pose_worker: Option<PoseChannel>,
     last_valid_pose_at: Option<Instant>,
     link: Link,
+    source: Option<Source>,
     trigger: Trigger,
     left_pressed: bool,
     right_pressed: bool,
     game: Option<GameSession>,
+    game_meta: Option<GameMeta>,
+}
+
+/// 開局時記下、結算時填進 `SessionResult` 的資料。
+struct GameMeta {
+    started_at_ms: i64,
+    source: Source,
+    calibration_version: Option<i64>,
+    trials: Vec<TrialResult>,
+}
+
+impl GameMeta {
+    /// 記下已結束的題目，並把開局資料填進 `SessionResult`。
+    fn fill(&mut self, outs: &mut [GameOutput]) {
+        for out in outs {
+            match out {
+                GameOutput::TrialResult(trial) => self.trials.push(trial.clone()),
+                GameOutput::SessionResult(result) => {
+                    result.started_at_ms = self.started_at_ms;
+                    result.source = self.source;
+                    result.calibration_version = self.calibration_version;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 先存再送：這位使用者第一場完成的場次加上「花園新手」，寫入失敗時回傳要送出的 `QueryError`。
+async fn save_finished(db: &SqlitePool, trials: &[TrialResult], outs: &mut [GameOutput]) -> Option<Event> {
+    let GameOutput::SessionResult(result) = outs.iter_mut().find(|out| matches!(out, GameOutput::SessionResult(_)))? else {
+        return None;
+    };
+    let saved = async {
+        let mut with_badge = result.clone();
+        if result.status == SessionStatus::Completed {
+            let past = store::query_sessions(db, &result.user_id, None, None, None, None).await?;
+            if !past.iter().any(|item| item.status == SessionStatus::Completed) {
+                with_badge.badges.insert(0, store::GARDEN_ROOKIE.into());
+            }
+        }
+        store::save_session(db, &with_badge, trials).await?;
+        Ok::<_, Error>(with_badge)
+    };
+    match saved.await {
+        Ok(with_badge) => {
+            *result = with_badge;
+            None
+        }
+        Err(error) => Some(Event::QueryError { request: "SaveSession".into(), error: error.to_string() }),
+    }
+}
+
+async fn run_query(db: &SqlitePool, command: Command) -> Event {
+    let (request, result) = match command {
+        Command::ListUsers => ("ListUsers", store::list_users(db).await.map(|user_ids| Event::Users { user_ids })),
+        Command::AddUser { user_id } => (
+            "AddUser",
+            match store::add_user(db, &user_id).await {
+                Ok(()) => store::list_users(db).await.map(|user_ids| Event::Users { user_ids }),
+                Err(error) => Err(error),
+            },
+        ),
+        Command::QuerySessions { user_id, from_ms, to_ms, difficulty, format } => (
+            "QuerySessions",
+            store::query_sessions(db, &user_id, from_ms, to_ms, difficulty, format)
+                .await
+                .map(|items| Event::Sessions { items }),
+        ),
+        Command::GetSession { session_id } => (
+            "GetSession",
+            store::get_session(db, &session_id)
+                .await
+                .map(|(result, trials)| Event::SessionDetail { result, trials }),
+        ),
+        Command::CompareSessions { user_id, difficulty, format } => (
+            "CompareSessions",
+            store::compare_sessions(db, &user_id, difficulty, format)
+                .await
+                .map(|groups| Event::Comparable { groups }),
+        ),
+        Command::GetPersonalBest { session_id } => (
+            "GetPersonalBest",
+            store::personal_best(db, &session_id)
+                .await
+                .map(|best| Event::PersonalBest { session_id, best }),
+        ),
+        Command::GetLeaderboard { difficulty, format, trials, duration_ms, answer_ms } => (
+            "GetLeaderboard",
+            store::leaderboard(db, (difficulty, format, trials, duration_ms, answer_ms))
+                .await
+                .map(|items| Event::Leaderboard { items }),
+        ),
+        Command::GetGoalBadge { user_id } => (
+            "GetGoalBadge",
+            store::get_goal_badge(db, &user_id)
+                .await
+                .map(|badge| Event::GoalBadge { user_id, badge }),
+        ),
+        Command::SetGoalBadge { user_id, badge } => (
+            "SetGoalBadge",
+            match store::set_goal_badge(db, &user_id, badge.as_deref()).await {
+                Ok(()) => Ok(Event::GoalBadge { user_id, badge }),
+                Err(error) => Err(error),
+            },
+        ),
+        other => return Event::GameError { error: format!("不是查詢指令：{other:?}") },
+    };
+    result.unwrap_or_else(|error| Event::QueryError { request: request.into(), error: error.to_string() })
 }
 
 impl StreamState {
-    fn new(pose_worker: Option<PoseChannel>, pose_error: Option<String>) -> Self {
+    fn new(pose_worker: Option<PoseChannel>, pose_error: Option<String>, db: SqlitePool) -> Self {
         Self {
+            db,
             origin: Instant::now(),
             decoder: Decoder::default(),
             serial_inputs: 0,
@@ -271,10 +416,12 @@ impl StreamState {
             pose_worker,
             last_valid_pose_at: None,
             link: Link::default(),
+            source: None,
             trigger: Trigger::default(),
             left_pressed: false,
             right_pressed: false,
             game: None,
+            game_meta: None,
         }
     }
 
@@ -374,6 +521,7 @@ async fn handle_command(
             };
             let link = Event::Link {
                 state: state.link.state(),
+                source: state.source,
             };
             events.send(status).await.map_err(|_| ())?;
             events.send(calibration.status(None)).await.map_err(|_| ())?;
@@ -410,6 +558,19 @@ async fn handle_command(
                     return Ok(());
                 }
             };
+            match store::user_exists(&calibration.db, &config.user_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let error = "找不到這個使用者代號".to_string();
+                    events.send(Event::GameError { error }).await.map_err(|_| ())?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    let error = format!("無法讀取使用者代號：{error}");
+                    events.send(Event::GameError { error }).await.map_err(|_| ())?;
+                    return Ok(());
+                }
+            }
             let now = Instant::now();
             let ready_cal = calibration.current.as_ref().is_some_and(|c| {
                 c.offset.iter().all(Option::is_some) && c.scale.iter().all(Option::is_some)
@@ -437,13 +598,26 @@ async fn handle_command(
                     .map_err(|_| ())?;
                 return Ok(());
             }
+            let Some(source) = state.source else {
+                events
+                    .send(Event::GameError { error: "踏板未連線".into() })
+                    .await
+                    .map_err(|_| ())?;
+                return Ok(());
+            };
             let unix_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
             let now_ms = state.mono_ms(now);
             let last_valid_pose_ms = state.last_valid_pose_at.map_or(now_ms, |t| state.mono_ms(t));
-            let (session, outs) = GameSession::start(
+            let mut meta = GameMeta {
+                started_at_ms: unix_ms as i64,
+                source,
+                calibration_version: calibration.current.as_ref().map(|c| c.version),
+                trials: Vec::new(),
+            };
+            let (session, mut outs) = GameSession::start(
                 format!("S{unix_ms}"),
                 config,
                 (unix_ms as u64) ^ now_ms,
@@ -451,8 +625,10 @@ async fn handle_command(
                 last_valid_pose_ms,
                 (state.left_pressed, state.right_pressed),
             );
+            meta.fill(&mut outs);
             if !session.is_finished() {
                 state.game = Some(session);
+                state.game_meta = Some(meta);
             }
             send_game_outputs(events, outs).await?;
         }
@@ -464,6 +640,10 @@ async fn handle_command(
         }
         Command::EndGame => {
             step_or_no_game(state, events, GameInput::End).await?;
+        }
+        query => {
+            let event = run_query(&calibration.db, query).await;
+            events.send(event).await.map_err(|_| ())?;
         }
     }
     Ok(())
@@ -509,14 +689,15 @@ async fn process_input(
     calibration: &mut CalibrationState,
 ) -> Result<(), ()> {
     match input {
-        Input::Link { connected } => {
+        Input::Link { connected, source } => {
+            state.source = Some(source);
             if connected {
                 state.decoder.restart_stream();
             }
             let now = Instant::now();
             if let Some(next) = state.link.on_link(connected, now) {
                 events
-                    .send(Event::Link { state: next })
+                    .send(Event::Link { state: next, source: state.source })
                     .await
                     .map_err(|_| ())?;
                 step_game(state, events, now, GameInput::Link(next)).await?;
@@ -537,7 +718,7 @@ async fn process_input(
                     .flatten();
                 if let Some(next) = activity {
                     events
-                        .send(Event::Link { state: next })
+                        .send(Event::Link { state: next, source: state.source })
                         .await
                         .map_err(|_| ())?;
                     step_game(state, events, now, GameInput::Link(next)).await?;
@@ -643,11 +824,22 @@ async fn step_game_at(
     let Some(game) = &mut state.game else {
         return Ok(());
     };
-    let outs = game.step(now_ms, input);
+    let mut outs = game.step(now_ms, input);
+    if let Some(meta) = &mut state.game_meta {
+        meta.fill(&mut outs);
+    }
+    let mut save_error = None;
     if game.is_finished() {
         state.game = None;
+        if let Some(meta) = state.game_meta.take() {
+            save_error = save_finished(&state.db, &meta.trials, &mut outs).await;
+        }
     }
-    send_game_outputs(events, outs).await
+    send_game_outputs(events, outs).await?;
+    if let Some(error) = save_error {
+        events.send(error).await.map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 async fn send_game_outputs(events: &mpsc::Sender<Event>, outs: Vec<GameOutput>) -> Result<(), ()> {
@@ -694,9 +886,21 @@ mod tests {
             Event::CalibrationStatus {
                 current,
                 error: None,
-            } => (handle, current),
+            } => {
+                add_test_user(&mut handle).await;
+                (handle, current)
+            }
             _ => panic!("unexpected startup event: {event:?}"),
         }
+    }
+
+    /// 開局需要已存在的使用者代號；重開同一個資料庫時已存在，回 `QueryError` 也算數。
+    async fn add_test_user(handle: &mut Handle) {
+        handle.commands.send(Command::AddUser { user_id: "K01".into() }).await.unwrap();
+        assert!(matches!(
+            handle.events.recv().await,
+            Some(Event::Users { .. } | Event::QueryError { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1062,9 +1266,7 @@ mod tests {
         let _ = handle.events.recv().await.unwrap();
         assert_eq!(
             handle.events.recv().await,
-            Some(Event::Link {
-                state: LinkState::NeverConnected
-            })
+            Some(Event::Link { state: LinkState::NeverConnected, source: None })
         );
 
         collect(&mut handle, Command::Tare, [0; 4]).await;
@@ -1088,13 +1290,13 @@ mod tests {
         time::pause();
         handle
             .inputs
-            .send(Input::Link { connected: true })
+            .send(Input::Link { connected: true, source: Source::Simulated })
             .await
             .unwrap();
         let conn = handle.events.recv().await.unwrap();
         assert_eq!(
             serde_json::to_string(&conn).unwrap(),
-            r#"{"type":"Link","state":"Connected"}"#
+            r#"{"type":"Link","state":"Connected","source":"Simulated"}"#
         );
 
         // 左側 42 kg（FL 18 + RL 24）、右側 18 kg（FR 8 + RR 10），左佔比 0.7
@@ -1135,9 +1337,7 @@ mod tests {
         time::advance(std::time::Duration::from_millis(600)).await;
         assert_eq!(
             handle.events.recv().await,
-            Some(Event::Link {
-                state: LinkState::Stale
-            })
+            Some(Event::Link { state: LinkState::Stale, source: Some(Source::Simulated) })
         );
         assert_eq!(
             handle.events.recv().await,
@@ -1159,9 +1359,7 @@ mod tests {
         ));
         assert_eq!(
             handle.events.recv().await,
-            Some(Event::Link {
-                state: LinkState::Stale
-            })
+            Some(Event::Link { state: LinkState::Stale, source: Some(Source::Simulated) })
         );
 
         // 有一路無效的包：只送 Sensor，不算收到資料（維持 Stale），也不判定踩踏
@@ -1198,9 +1396,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             handle.events.recv().await,
-            Some(Event::Link {
-                state: LinkState::Connected
-            })
+            Some(Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) })
         );
         assert!(matches!(
             handle.events.recv().await,
@@ -1209,24 +1405,41 @@ mod tests {
 
         handle
             .inputs
-            .send(Input::Link { connected: false })
+            .send(Input::Link { connected: false, source: Source::Simulated })
             .await
             .unwrap();
         let disc = handle.events.recv().await.unwrap();
         assert_eq!(
             serde_json::to_string(&disc).unwrap(),
-            r#"{"type":"Link","state":"Disconnected"}"#
+            r#"{"type":"Link","state":"Disconnected","source":"Simulated"}"#
         );
+    }
+
+    #[tokio::test]
+    async fn link_event_carries_the_source_of_the_latest_link_input() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        for (connected, source, state) in [
+            (true, Source::Device, LinkState::Connected),
+            (false, Source::Device, LinkState::Disconnected),
+            (true, Source::Simulated, LinkState::Connected),
+        ] {
+            handle.inputs.send(Input::Link { connected, source }).await.unwrap();
+            assert_eq!(
+                handle.events.recv().await,
+                Some(Event::Link { state, source: Some(source) })
+            );
+        }
     }
 
     #[test]
     fn link_and_trigger_json_match_the_contract() {
         let docs = include_str!("../../docs/ui-api.md");
         for json in [
-            r#"{"type":"Link","state":"NeverConnected"}"#,
-            r#"{"type":"Link","state":"Connected"}"#,
-            r#"{"type":"Link","state":"Stale"}"#,
-            r#"{"type":"Link","state":"Disconnected"}"#,
+            r#"{"type":"Link","state":"NeverConnected","source":null}"#,
+            r#"{"type":"Link","state":"Connected","source":"Simulated"}"#,
+            r#"{"type":"Link","state":"Connected","source":"Device"}"#,
+            r#"{"type":"Link","state":"Stale","source":"Simulated"}"#,
+            r#"{"type":"Link","state":"Disconnected","source":"Device"}"#,
             r#"{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}"#,
             r#"{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}"#,
         ] {
@@ -1250,6 +1463,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(handle.events.recv().await, Some(Event::CalibrationStatus { .. })));
+        add_test_user(&mut handle).await;
         handle
     }
 
@@ -1380,12 +1594,199 @@ mod tests {
             r#"{"type":"Prompt","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"highlight":true,"answer_ms":6000}"#,
             r#"{"type":"Shot","session_id":"S1700000000000","trial_index":1,"side":"Left","hit":true}"#,
             r#"{"type":"TrialResult","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"hit":true,"first_try":true,"wrong_shots":0,"first_side":"Left","prompt_at_ms":0,"first_at_ms":420,"reaction_ms":420}"#,
-            r#"{"type":"SessionResult","session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"]}"#,
+            r#"{"type":"SessionResult","session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}"#,
         ] {
             let ev: Event = serde_json::from_str(json).unwrap();
             assert_eq!(serde_json::to_string(&ev).unwrap(), json);
             assert!(docs.contains(json), "missing event in ui-api.md: {json}");
         }
+    }
+
+    macro_rules! session_json {
+        () => {
+            r#"{"session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}"#
+        };
+    }
+
+    macro_rules! trial_json {
+        () => {
+            r#"{"session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"hit":true,"first_try":true,"wrong_shots":0,"first_side":"Left","prompt_at_ms":0,"first_at_ms":420,"reaction_ms":420}"#
+        };
+    }
+
+    #[test]
+    fn query_commands_and_events_json_match_the_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"ListUsers"}"#,
+            r#"{"type":"AddUser","user_id":"K01"}"#,
+            r#"{"type":"QuerySessions","user_id":"K01","from_ms":1700000000000,"to_ms":null,"difficulty":"Basic","format":null}"#,
+            r#"{"type":"GetSession","session_id":"S1700000000000"}"#,
+            r#"{"type":"CompareSessions","user_id":"K01","difficulty":null,"format":"Trials"}"#,
+            r#"{"type":"GetPersonalBest","session_id":"S1700000000000"}"#,
+            r#"{"type":"GetLeaderboard","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000}"#,
+            r#"{"type":"GetGoalBadge","user_id":"K01"}"#,
+            r#"{"type":"SetGoalBadge","user_id":"K01","badge":"SharpGuard"}"#,
+            r#"{"type":"SetGoalBadge","user_id":"K01","badge":null}"#,
+        ] {
+            let command: Command = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert!(docs.contains(json), "missing command in ui-api.md: {json}");
+        }
+        for json in [
+            r#"{"type":"Users","user_ids":["K01","K02"]}"#,
+            concat!(r#"{"type":"Sessions","items":["#, session_json!(), r#"]}"#),
+            r#"{"type":"Sessions","items":[]}"#,
+            concat!(r#"{"type":"SessionDetail","result":"#, session_json!(), r#","trials":["#, trial_json!(), r#"]}"#),
+            concat!(r#"{"type":"Comparable","groups":[{"difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"items":["#, session_json!(), r#"]}]}"#),
+            concat!(r#"{"type":"PersonalBest","session_id":"S1700000000000","best":"#, session_json!(), r#"}"#),
+            r#"{"type":"PersonalBest","session_id":"S1700000000000","best":null}"#,
+            concat!(r#"{"type":"Leaderboard","items":[{"rank":1,"user_id":"K01","result":"#, session_json!(), r#"}]}"#),
+            r#"{"type":"GoalBadge","user_id":"K01","badge":"SharpGuard"}"#,
+            r#"{"type":"GoalBadge","user_id":"K01","badge":null}"#,
+            r#"{"type":"QueryError","request":"SaveSession","error":"無法儲存場次"}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json), "missing event in ui-api.md: {json}");
+        }
+    }
+
+    async fn ask(handle: &mut Handle, command: Command) -> Event {
+        handle.commands.send(command).await.unwrap();
+        handle.events.recv().await.unwrap()
+    }
+
+    fn query_error(request: &str, error: &str) -> Event {
+        Event::QueryError { request: request.into(), error: error.into() }
+    }
+
+    #[tokio::test]
+    async fn query_commands_work_through_the_core() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        let add = |user_id: &str| Command::AddUser { user_id: user_id.into() };
+        assert_eq!(
+            ask(&mut handle, add("K02")).await,
+            Event::Users { user_ids: vec!["K01".into(), "K02".into()] }
+        );
+        assert_eq!(ask(&mut handle, add("K02")).await, query_error("AddUser", "這個代號已經存在"));
+        assert!(matches!(ask(&mut handle, add("bad id")).await, Event::QueryError { request, .. } if request == "AddUser"));
+        assert_eq!(
+            ask(&mut handle, Command::ListUsers).await,
+            Event::Users { user_ids: vec!["K01".into(), "K02".into()] }
+        );
+        let badge = |badge: Option<&str>| Command::SetGoalBadge { user_id: "K01".into(), badge: badge.map(Into::into) };
+        let get = Command::GetGoalBadge { user_id: "K01".into() };
+        assert_eq!(ask(&mut handle, get).await, Event::GoalBadge { user_id: "K01".into(), badge: None });
+        assert_eq!(
+            ask(&mut handle, badge(Some("SideCaptain"))).await,
+            Event::GoalBadge { user_id: "K01".into(), badge: Some("SideCaptain".into()) }
+        );
+        assert_eq!(ask(&mut handle, badge(Some("Nope"))).await, query_error("SetGoalBadge", "不認得這個徽章"));
+        assert_eq!(
+            ask(&mut handle, Command::GetGoalBadge { user_id: "K99".into() }).await,
+            query_error("GetGoalBadge", "找不到這個代號")
+        );
+        assert_eq!(
+            ask(&mut handle, Command::QuerySessions { user_id: "K01".into(), from_ms: None, to_ms: None, difficulty: None, format: None }).await,
+            Event::Sessions { items: Vec::new() }
+        );
+        assert_eq!(
+            ask(&mut handle, Command::CompareSessions { user_id: "K01".into(), difficulty: None, format: None }).await,
+            Event::Comparable { groups: Vec::new() }
+        );
+        assert_eq!(
+            ask(&mut handle, Command::GetLeaderboard { difficulty: Difficulty::Basic, format: Format::Trials, trials: Some(10), duration_ms: None, answer_ms: 6000 }).await,
+            Event::Leaderboard { items: Vec::new() }
+        );
+        for (request, command) in [
+            ("GetSession", Command::GetSession { session_id: "S0".into() }),
+            ("GetPersonalBest", Command::GetPersonalBest { session_id: "S0".into() }),
+        ] {
+            assert_eq!(ask(&mut handle, command).await, query_error(request, "找不到這個場次"));
+        }
+    }
+
+    #[tokio::test]
+    async fn start_game_rejects_an_unknown_user_id() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        let Command::StartGame { difficulty, format, trials, duration_ms, answer_ms, .. } = start_cmd(Some(2), Some(1000)) else {
+            unreachable!()
+        };
+        let command = Command::StartGame { user_id: "K99".into(), difficulty, format, trials, duration_ms, answer_ms };
+        assert_eq!(ask(&mut handle, command).await, Event::GameError { error: "找不到這個使用者代號".into() });
+    }
+
+    fn finished(db_user: &str, status: SessionStatus) -> (Vec<TrialResult>, Vec<GameOutput>) {
+        let config = GameConfig::from_params(game::StartParams {
+            user_id: db_user.into(),
+            difficulty: Difficulty::Basic,
+            format: Format::Trials,
+            trials: Some(2),
+            duration_ms: None,
+            answer_ms: None,
+        })
+        .unwrap();
+        let session_id = format!("S{}", status as u8);
+        let trials = vec![TrialResult {
+            session_id: session_id.clone(),
+            trial_index: 1,
+            target: Side::Left,
+            left_dist: 2,
+            right_dist: 6,
+            hit: true,
+            first_try: true,
+            wrong_shots: 0,
+            first_side: Some(Side::Left),
+            prompt_at_ms: 0,
+            first_at_ms: Some(400),
+            reaction_ms: Some(400),
+        }];
+        let result = game::summarize(session_id, &config, status, None, &trials);
+        (trials, vec![GameOutput::SessionResult(result)])
+    }
+
+    #[tokio::test]
+    async fn garden_rookie_goes_to_the_first_completed_session_only() {
+        let db = store::connect("sqlite::memory:", false).await.unwrap();
+        store::add_user(&db, "K01").await.unwrap();
+        let badges = |outs: &[GameOutput]| match &outs[0] {
+            GameOutput::SessionResult(result) => result.badges.clone(),
+            _ => unreachable!(),
+        };
+        // 之前只有提前結束的場次：這場完成的仍算第一場，提前結束的自己不拿徽章。
+        let (trials, mut aborted) = finished("K01", SessionStatus::Aborted);
+        assert_eq!(save_finished(&db, &trials, &mut aborted).await, None);
+        assert!(badges(&aborted).is_empty());
+        let (mut trials, mut first) = finished("K01", SessionStatus::Completed);
+        trials[0].session_id = "S0".into();
+        if let GameOutput::SessionResult(result) = &mut first[0] {
+            result.session_id = "S0".into();
+        }
+        assert_eq!(save_finished(&db, &trials, &mut first).await, None);
+        assert_eq!(badges(&first), ["GardenRookie"]);
+        // 第二場完成的不再給。
+        let (mut trials, mut second) = finished("K01", SessionStatus::Completed);
+        trials[0].session_id = "S9".into();
+        if let GameOutput::SessionResult(result) = &mut second[0] {
+            result.session_id = "S9".into();
+        }
+        assert_eq!(save_finished(&db, &trials, &mut second).await, None);
+        assert!(badges(&second).is_empty());
+        // 存進去的跟送出去的一致。
+        let (stored, _) = store::get_session(&db, "S0").await.unwrap();
+        assert_eq!(stored.badges, ["GardenRookie"]);
+    }
+
+    #[tokio::test]
+    async fn save_failure_reports_query_error_and_keeps_the_result() {
+        let db = store::connect("sqlite::memory:", false).await.unwrap();
+        let (trials, mut outs) = finished("K77", SessionStatus::Completed);
+        let error = save_finished(&db, &trials, &mut outs).await;
+        assert!(matches!(error, Some(Event::QueryError { request, .. }) if request == "SaveSession"));
+        // 沒存下來就不加徽章也不影響送出的結果；結果仍在，由呼叫端照常送出。
+        assert!(matches!(&outs[0], GameOutput::SessionResult(result) if result.user_id == "K77" && result.badges.is_empty()));
+        assert!(store::query_sessions(&db, "K77", None, None, None, None).await.unwrap().is_empty());
     }
 
     async fn calibrate_all_four(handle: &mut Handle) {
@@ -1450,8 +1851,8 @@ mod tests {
         );
 
         // 條件 3：已連線但尚未校正
-        no_pose.inputs.send(Input::Link { connected: true }).await.unwrap();
-        assert_eq!(no_pose.events.recv().await, Some(Event::Link { state: LinkState::Connected }));
+        no_pose.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
+        assert_eq!(no_pose.events.recv().await, Some(Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }));
         no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
         assert_eq!(
             no_pose.events.recv().await,
@@ -1476,8 +1877,8 @@ mod tests {
         // 條件 5 與條件 1（載入真實姿態模型的核心）
         let mut handle = pose_core("yolo11n-pose.onnx").await;
         calibrate_all_four(&mut handle).await;
-        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
-        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected });
+        handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
+        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) });
 
         // 條件 5：送 empty.jpg（NoPerson），最近 1 秒內沒有 Valid Pose → 未偵測到人
         let dir = repo_file("tools").join("testdata/pose");
@@ -1574,9 +1975,9 @@ mod tests {
                 break;
             }
         }
-        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
+        handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
         loop {
-            if matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected }) {
+            if matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }) {
                 break;
             }
         }
@@ -1660,8 +2061,8 @@ mod tests {
         };
 
         // 第 2 題中途斷線 → AnomalyPaused (Disconnected)，恢復並 ResumeGame 後重出第 2 題並完成整局
-        handle.inputs.send(Input::Link { connected: false }).await.unwrap();
-        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Disconnected });
+        handle.inputs.send(Input::Link { connected: false, source: Source::Simulated }).await.unwrap();
+        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Disconnected, source: Some(Source::Simulated) });
         assert!(matches!(
             recv_non_sensor(&mut handle).await,
             Event::GameState {
@@ -1672,8 +2073,8 @@ mod tests {
             }
         ));
 
-        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
-        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected });
+        handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
+        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) });
         assert!(matches!(
             recv_non_sensor(&mut handle).await,
             Event::GameState { phase: GamePhase::AnomalyPaused, resumable: true, .. }
@@ -1703,7 +2104,7 @@ mod tests {
 
         // 最後一題 Feedback 1 秒後結束並送 SessionResult
         let mut saw_finished = false;
-        loop {
+        let finished = loop {
             tokio::select! {
                 ev = recv_non_sensor(&mut handle) => match ev {
                     Event::GameState { phase: GamePhase::Finished, score: 2, .. } => saw_finished = true,
@@ -1711,7 +2112,11 @@ mod tests {
                         assert!(saw_finished);
                         assert_eq!(res.status, SessionStatus::Completed);
                         assert_eq!((res.questions, res.hits, res.first_try, res.misses), (2, 2, 2, 0));
-                        break;
+                        assert!(res.started_at_ms > 1_600_000_000_000);
+                        assert_eq!(res.source, Source::Simulated);
+                        assert_eq!(res.calibration_version, Some(5));
+                        assert_eq!(res.badges, ["GardenRookie"]);
+                        break res;
                     }
                     Event::Trigger { .. } => {}
                     other => panic!("unexpected event finishing game: {other:?}"),
@@ -1719,6 +2124,19 @@ mod tests {
                 _ = time::sleep(Duration::from_millis(120)) => {
                     send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 2).await;
                 }
+            }
+        };
+        // 結果已先存進資料庫：查回來跟送出的一致。
+        handle.commands.send(Command::GetSession { session_id: finished.session_id.clone() }).await.unwrap();
+        loop {
+            match recv_non_sensor(&mut handle).await {
+                Event::SessionDetail { result, trials } => {
+                    assert_eq!(result, finished);
+                    assert_eq!(trials.len(), 2);
+                    break;
+                }
+                Event::Trigger { .. } | Event::Link { .. } => {}
+                other => panic!("unexpected event after game: {other:?}"),
             }
         }
         cam_task.abort();
@@ -1755,8 +2173,8 @@ mod tests {
 
         let cam_task = spawn_valid_pose_stream(handle.inputs.clone());
         while !matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {}
-        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
-        while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected }) {}
+        handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
+        while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }) {}
         handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
         cam_task.abort();
@@ -1768,8 +2186,8 @@ mod tests {
         calibrate_all_four(&mut handle).await;
         let cam_task = spawn_valid_pose_stream(handle.inputs.clone());
         while !matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {}
-        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
-        while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected }) {}
+        handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
+        while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }) {}
 
         let press_left: Vec<_> = (0..6u16)
             .flat_map(|i| encode(&SensorFrame { seq: 90 + i, t_ms: [3000 + u32::from(i) * 25; 4], raw: [18000, 8000, 24000, 10000], valid_mask: 15, ..FRAME }))
@@ -1778,8 +2196,8 @@ mod tests {
         while !matches!(recv_non_sensor(&mut handle).await, Event::Trigger { side: Side::Left, pressed: true, .. }) {}
 
         for (connected, expected) in [(false, LinkState::Disconnected), (true, LinkState::Connected)] {
-            handle.inputs.send(Input::Link { connected }).await.unwrap();
-            while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state } if state == expected) {}
+            handle.inputs.send(Input::Link { connected, source: Source::Simulated }).await.unwrap();
+            while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state, .. } if state == expected) {}
         }
         handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));

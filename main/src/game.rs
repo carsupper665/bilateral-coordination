@@ -1,4 +1,4 @@
-use crate::{link::LinkState, pose::PoseQuality, trigger::Side};
+use crate::{link::LinkState, pose::PoseQuality, trigger::Side, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -177,6 +177,9 @@ pub struct SessionResult {
     pub rt_right_ms: Option<f64>,
     pub rt_right_n: u32,
     pub badges: Vec<String>,
+    pub started_at_ms: i64,
+    pub source: Source,
+    pub calibration_version: Option<i64>,
 }
 
 pub(crate) struct Rng(u64);
@@ -343,6 +346,10 @@ pub(crate) fn summarize(
         rt_right_ms: (rt_right_n > 0).then(|| rt_right_sum as f64 / f64::from(rt_right_n)),
         rt_right_n,
         badges,
+        // 以下三項由 lib.rs 在遊戲結束時填入。
+        started_at_ms: 0,
+        source: Source::Simulated,
+        calibration_version: None,
     }
 }
 

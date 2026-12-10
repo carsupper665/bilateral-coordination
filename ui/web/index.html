@@ -15,6 +15,8 @@
         <button type="button" data-nav="device">設備檢查</button>
         <button type="button" data-nav="calibration">校正</button>
         <button type="button" data-nav="game">遊戲</button>
+        <button type="button" data-nav="pro">專業檢視</button>
+        <button type="button" data-nav="history">歷史</button>
       </nav>
       <div class="account" aria-live="polite">
         <span id="status-user" class="status-pill" hidden></span>
@@ -179,6 +181,7 @@
             <button type="button" id="game-pause-btn" class="action" disabled>暫停</button>
             <button type="button" id="game-resume-btn" class="action" disabled>繼續</button>
             <button type="button" id="game-end-btn" class="action" disabled>結束</button>
+            <button type="button" id="game-pro-btn" class="action">專業檢視</button>
           </div>
         </div>
 
@@ -227,9 +230,148 @@
           <p>請找陪同者協助確認踏板連線與鏡頭位置。</p>
           <div class="row">
             <button type="button" id="game-anomaly-resume" class="action primary" hidden>確認續玩</button>
+            <button type="button" id="game-anomaly-end" class="action">結束練習</button>
           </div>
         </div>
       </dialog>
+    </section>
+
+    <section class="screen" data-screen="pro" hidden>
+      <div class="stack">
+        <div class="row spread">
+          <h2>專業檢視</h2>
+          <button type="button" id="pro-back-game" class="action primary" hidden>回到遊戲</button>
+        </div>
+        <p id="pro-game-note" class="error" hidden></p>
+        <div class="split">
+          <div class="stack">
+            <div class="pairs">
+              <div class="metric"><span>FL（左前）</span><strong id="pro-kg-fl">—</strong></div>
+              <div class="metric"><span>FR（右前）</span><strong id="pro-kg-fr">—</strong></div>
+              <div class="metric"><span>RL（左後）</span><strong id="pro-kg-rl">—</strong></div>
+              <div class="metric"><span>RR（右後）</span><strong id="pro-kg-rr">—</strong></div>
+            </div>
+            <div class="box stack">
+              <div class="row spread">
+                <span>左右承重比例</span>
+                <strong id="pro-balance-text">—</strong>
+              </div>
+              <div class="balance-bar" aria-label="左右承重比例條">
+                <span id="pro-balance-left" style="width:0%"></span>
+                <span id="pro-balance-right" style="width:0%"></span>
+              </div>
+            </div>
+            <p id="pro-link-error" class="error" hidden></p>
+            <h3>資料品質</h3>
+            <div class="metric-grid">
+              <div class="metric"><span>受力取樣率</span><strong id="pro-sensor-rate">—</strong></div>
+              <div class="metric"><span>封包完整率</span><strong id="pro-packet-rate">—</strong></div>
+              <div class="metric"><span>姿態品質</span><strong id="pro-pose-quality">—</strong></div>
+              <div class="metric"><span>姿態每秒張數</span><strong id="pro-pose-rate">—</strong></div>
+              <div class="metric"><span>最後一筆受力</span><strong id="pro-sensor-age">—</strong></div>
+              <div class="metric"><span>最後一張姿態</span><strong id="pro-pose-age">—</strong></div>
+            </div>
+          </div>
+          <div class="stack">
+            <figure class="camera-feed">
+              <figcaption id="pro-cam-caption">攝影機狀態：等待畫面</figcaption>
+              <div id="pro-cam-idle" class="idle">尚未收到攝影機預覽畫面</div>
+              <div id="pro-cam-stage" class="camera-stage" hidden>
+                <img id="pro-cam-photo" class="camera-photo" alt="攝影機即時預覽">
+                <canvas id="pro-pose-canvas" class="pose-overlay"></canvas>
+              </div>
+            </figure>
+            <table class="pose-table">
+              <thead>
+                <tr><th>關節</th><th>x</th><th>y</th><th>信心</th></tr>
+              </thead>
+              <tbody id="pro-pose-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="screen" data-screen="history" hidden>
+      <div class="stack">
+        <h2>歷史紀錄</h2>
+        <div class="row">
+          <label class="field-label" for="his-user">
+            使用者代號
+            <select id="his-user"></select>
+          </label>
+          <label class="field-label" for="his-from">
+            起日
+            <input id="his-from" type="date">
+          </label>
+          <label class="field-label" for="his-to">
+            迄日
+            <input id="his-to" type="date">
+          </label>
+          <label class="field-label" for="his-difficulty">
+            難度
+            <select id="his-difficulty">
+              <option value="">全部</option>
+              <option value="Basic">初階</option>
+              <option value="Advanced">進階</option>
+            </select>
+          </label>
+          <label class="field-label" for="his-format">
+            局長
+            <select id="his-format">
+              <option value="">全部</option>
+              <option value="Trials">題數制（10 題）</option>
+              <option value="Timed">計時制（30 秒）</option>
+            </select>
+          </label>
+          <button type="button" id="his-query" class="action primary">查詢</button>
+        </div>
+        <p id="his-error" class="error" hidden></p>
+        <table class="pose-table" id="his-table" hidden>
+          <thead>
+            <tr>
+              <th>日期時間</th>
+              <th>難度</th>
+              <th>局長</th>
+              <th>得分（命中）</th>
+              <th>首次選對</th>
+              <th>漏擊</th>
+              <th>狀態</th>
+              <th>資料來源</th>
+              <th>設定</th>
+            </tr>
+          </thead>
+          <tbody id="his-body"></tbody>
+        </table>
+        <p id="his-empty" class="small">請選擇條件後按「查詢」。</p>
+        <div id="his-comparison" class="box comparison stack" hidden></div>
+      </div>
+    </section>
+
+    <section class="screen" data-screen="leaderboard" hidden>
+      <div class="stack">
+        <div class="row spread">
+          <h2>排行榜</h2>
+          <button type="button" id="lb-back" class="action">回到結果</button>
+        </div>
+        <div class="pairs">
+          <button type="button" class="action tile" data-lb-difficulty="Basic" aria-pressed="true">初階</button>
+          <button type="button" class="action tile" data-lb-difficulty="Advanced" aria-pressed="false">進階</button>
+        </div>
+        <div class="pairs">
+          <button type="button" class="action tile" data-lb-format="Trials" aria-pressed="true">10 題</button>
+          <button type="button" class="action tile" data-lb-format="Timed" aria-pressed="false">30 秒</button>
+        </div>
+        <label class="field-label" for="lb-answer">
+          作答秒數（1～15 秒）
+          <input id="lb-answer" type="number" min="1" max="15" step="1" value="6">
+        </label>
+        <p class="small">每位代號只列相同設定下最好的一場完整場次；提前結束的場次不列入。</p>
+        <p id="lb-error" class="error" hidden></p>
+        <div id="lb-podium" class="podium" hidden></div>
+        <ul id="lb-list" class="list"></ul>
+        <p id="lb-empty" class="small" hidden>還沒有完整場次</p>
+      </div>
     </section>
 
     <section class="screen" data-screen="result" hidden>
@@ -261,6 +403,19 @@
         </div>
 
         <div class="box stack">
+          <h3>跟自己過去最佳比較</h3>
+          <p id="res-best-text" class="small">—</p>
+        </div>
+
+        <div class="stack">
+          <div class="row spread">
+            <h3>下一個目標徽章</h3>
+            <span id="res-goal-hint" class="small"></span>
+          </div>
+          <div class="pairs" id="res-goal-badges"></div>
+        </div>
+
+        <div class="box stack">
           <h3>逐題明細</h3>
           <table class="pose-table">
             <thead>
@@ -283,7 +438,11 @@
         <div class="row">
           <button type="button" id="res-play-again" class="action primary">再玩一局</button>
           <button type="button" id="res-go-home" class="action">回首頁</button>
-          <button type="button" id="res-go-history" class="action" disabled>看歷史</button>
+          <button type="button" id="res-go-history" class="action">看歷史</button>
+        </div>
+        <div class="row">
+          <span class="small">陪同者操作：</span>
+          <button type="button" id="res-go-leaderboard" class="action">查看排行榜</button>
         </div>
       </div>
     </section>

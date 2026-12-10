@@ -3,6 +3,9 @@ import { initDevice } from "./pages/device.js";
 import { initCalibration } from "./pages/calibration.js";
 import { initGame } from "./pages/game.js";
 import { initResult } from "./pages/result.js";
+import { initPro } from "./pages/pro.js";
+import { initHistory } from "./pages/history.js";
+import { initLeaderboard } from "./pages/leaderboard.js";
 
 const LINK_LABELS = {
   NeverConnected: "未連線",
@@ -10,6 +13,7 @@ const LINK_LABELS = {
   Stale: "資料逾時",
   Disconnected: "中斷",
 };
+const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
 const POSE_LABELS = {
   Valid: "偵測到人",
   NoPerson: "未偵測到",
@@ -20,6 +24,7 @@ const state = {
   page: "home",
   config: { userId: "", difficulty: null, format: null, answerSec: 4 },
   linkState: "NeverConnected",
+  source: null,
   deviceStatus: null,
   lastPose: null,
   lastPoseAtMs: 0,
@@ -28,6 +33,9 @@ const state = {
   pressed: { Left: false, Right: false },
   trialResults: [],
   lastSessionResult: null,
+  gameActive: false,
+  historyUser: "",
+  leaderboardSettings: null,
 };
 
 const coreListeners = [];
@@ -38,6 +46,7 @@ const statusUser = document.querySelector("#status-user");
 const statusMode = document.querySelector("#status-mode");
 const statusLink = document.querySelector("#status-link");
 const statusCamera = document.querySelector("#status-camera");
+const statusSource = document.querySelector("#status-source");
 
 function renderStatusBar() {
   const uid = state.config.userId.trim();
@@ -58,6 +67,8 @@ function renderStatusBar() {
 
   statusLink.textContent = `踏板：${LINK_LABELS[state.linkState] ?? state.linkState}`;
   statusLink.classList.toggle("error", state.linkState === "Disconnected" || state.linkState === "Stale");
+
+  statusSource.textContent = `資料來源：${SOURCE_LABELS[state.source] ?? "—"}`;
 
   const poseError = state.deviceStatus?.pose_error ?? null;
   if (poseError) {
@@ -94,6 +105,7 @@ function handleCoreEvent(payload) {
   if (!payload || typeof payload !== "object") return;
   if (payload.type === "Link") {
     state.linkState = payload.state;
+    state.source = payload.source ?? null;
     if (payload.state !== "Connected") state.pressed = { Left: false, Right: false };
   } else if (payload.type === "DeviceStatus") {
     state.deviceStatus = payload;
@@ -151,6 +163,9 @@ initDevice(app);
 initCalibration(app);
 initGame(app);
 initResult(app);
+initPro(app);
+initHistory(app);
+initLeaderboard(app);
 renderStatusBar();
 
 async function bootstrap() {
@@ -161,6 +176,7 @@ async function bootstrap() {
     for (const fn of previewListeners) fn(payload);
   });
   await sendCommand({ type: "Ping" });
+  await sendCommand({ type: "ListUsers" });
 }
 
 bootstrap().catch((error) => {

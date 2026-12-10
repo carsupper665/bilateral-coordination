@@ -24,6 +24,7 @@ export function initGame(app) {
   const anomalyDialog = document.querySelector("#game-anomaly-dialog");
   const anomalyReasonEl = document.querySelector("#game-anomaly-reason");
   const anomalyResumeBtn = document.querySelector("#game-anomaly-resume");
+  const proBtn = document.querySelector("#game-pro-btn");
   const controlErrorEl = document.createElement("span");
   controlErrorEl.className = "error";
   controlErrorEl.hidden = true;
@@ -49,6 +50,7 @@ export function initGame(app) {
   let lastAnomalyReason = "";
   let prePausePhase = "WaitCenter";
   let rafId = 0;
+  let lastState = null;
 
   function clearLanes() {
     for (const c of cellsLeft) c.textContent = "";
@@ -136,6 +138,14 @@ export function initGame(app) {
 
   anomalyDialog.addEventListener("cancel", (e) => e.preventDefault());
 
+  proBtn.addEventListener("click", () => app.goTo("pro"));
+  // 從專業檢視切回來：畫面一直跟著核心事件更新，只有異常暫停的對話框要重新顯示。
+  app.onPageChange((page) => {
+    if (page !== "game" || lastState?.phase !== "AnomalyPaused") return;
+    if (anomalyDialog.open) anomalyDialog.close();
+    anomalyDialog.showModal();
+  });
+
   pauseBtn.addEventListener("click", () => {
     app.sendCommand({ type: "PauseGame" }).catch(() => {});
   });
@@ -153,9 +163,15 @@ export function initGame(app) {
   anomalyResumeBtn.addEventListener("click", () => {
     app.sendCommand({ type: "ResumeGame" }).catch(() => {});
   });
+  // 異常一直沒恢復時，陪同者也要能結束；一樣走二次確認（疊在異常提示框上面）。
+  document.querySelector("#game-anomaly-end").addEventListener("click", () => {
+    if (!endDialog.open) endDialog.showModal();
+  });
 
   app.onCoreEvent((ev) => {
     if (ev.type === "GameState") {
+      lastState = ev;
+      app.state.gameActive = ev.phase !== "Finished";
       if (ev.session_id !== sessionId) {
         sessionId = ev.session_id;
         app.state.trialResults = [];
@@ -164,7 +180,7 @@ export function initGame(app) {
         prePausePhase = "WaitCenter";
       }
       controlErrorEl.hidden = true;
-      if (ev.phase !== "Finished" && app.state.page !== "game") {
+      if (ev.phase !== "Finished" && app.state.page !== "game" && app.state.page !== "pro") {
         app.goTo("game");
       }
 
@@ -211,7 +227,8 @@ export function initGame(app) {
       }
 
       if (ev.phase === "AnomalyPaused") {
-        if (endDialog.open) endDialog.close();
+        // 只在異常剛發生時關掉結束確認框；從異常框按「結束練習」開的不要關。
+        if (endDialog.open && !anomalyDialog.open) endDialog.close();
         if (ev.pause_reason && ANOMALY_LABELS[ev.pause_reason]) {
           lastAnomalyReason = ANOMALY_LABELS[ev.pause_reason];
         }

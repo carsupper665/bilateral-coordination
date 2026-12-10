@@ -1,7 +1,7 @@
 use image::imageops::{self, FilterType};
-use ort::{session::Session, value::TensorRef};
+use ort::{environment::Environment, session::Session, value::TensorRef};
 use serde::{Deserialize, Serialize};
-use std::{error::Error, ops::RangeInclusive, path::Path, time::Instant};
+use std::{error::Error, ops::RangeInclusive, path::Path, sync::Mutex, time::Instant};
 
 // 實機試拍後依實測調整
 const PERSON_CONF: f32 = 0.5;
@@ -11,6 +11,9 @@ const MODEL_SIZE: u32 = 640;
 const PAD_VALUE: f32 = 114.0 / 255.0;
 const CANDIDATES: usize = 8400;
 const LOWER_BODY: RangeInclusive<usize> = 11..=16;
+
+// ort 一個程序只能建立一次環境，第二次 build 會失敗，所以全程序共用同一個。
+static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PoseQuality {
@@ -39,7 +42,13 @@ impl PoseEngine {
     }
 
     fn try_load(path: &Path, cpu_only: bool) -> Result<Self, Box<dyn Error>> {
-        let env = ort::environment::init().build()?;
+        let env = {
+            let mut shared = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
+            match &*shared {
+                Some(env) => env.clone(),
+                None => shared.insert(ort::environment::init().build()?).clone(),
+            }
+        };
         let mut providers = Vec::new();
         #[cfg(windows)]
         if !cpu_only {
