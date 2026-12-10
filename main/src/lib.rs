@@ -1,3 +1,4 @@
+pub mod agent;
 mod calibration;
 mod config;
 mod game;
@@ -22,7 +23,7 @@ pub use pose::PoseQuality;
 use sensor::{DecodeStats, Decoder, SensorFrame};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-pub use store::{ComparableGroup, LeaderboardEntry};
+pub use store::{ComparableGroup, LeaderboardEntry, StaffMember};
 use std::{
     path::PathBuf,
     sync::{mpsc::{sync_channel, SyncSender, TrySendError}, Arc, Mutex},
@@ -79,6 +80,8 @@ pub enum Command {
     },
     GetGoalBadge { user_id: String },
     SetGoalBadge { user_id: String, badge: Option<String> },
+    ListStaff,
+    ListGrantedUsers { staff_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,6 +143,7 @@ pub enum Event {
     PersonalBest { session_id: String, best: Option<SessionResult> },
     Leaderboard { items: Vec<LeaderboardEntry> },
     GoalBadge { user_id: String, badge: Option<String> },
+    Staff { items: Vec<StaffMember> },
     QueryError { request: String, error: String },
 }
 
@@ -397,6 +401,16 @@ async fn run_query(db: &SqlitePool, command: Command) -> Event {
                 Ok(()) => Ok(Event::GoalBadge { user_id, badge }),
                 Err(error) => Err(error),
             },
+        ),
+        Command::ListStaff => (
+            "ListStaff",
+            store::list_staff(db).await.map(|items| Event::Staff { items }),
+        ),
+        Command::ListGrantedUsers { staff_id } => (
+            "ListGrantedUsers",
+            store::list_granted_users(db, &staff_id)
+                .await
+                .map(|user_ids| Event::Users { user_ids }),
         ),
         other => return Event::GameError { error: format!("不是查詢指令：{other:?}") },
     };
@@ -2204,5 +2218,52 @@ mod tests {
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::Prompt { trial_index: 1, .. }));
         cam_task.abort();
+    }
+
+    #[test]
+    fn staff_commands_and_events_json_match_the_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"ListStaff"}"#,
+            r#"{"type":"ListGrantedUsers","staff_id":"T01"}"#,
+        ] {
+            let command: Command = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert!(docs.contains(json), "missing command in ui-api.md: {json}");
+        }
+        for json in [
+            r#"{"type":"Staff","items":[{"staff_id":"T01","name":"林治療師"},{"staff_id":"T02","name":"陳老師"}]}"#,
+            r#"{"type":"Users","user_ids":["K01","K02"]}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json), "missing event in ui-api.md: {json}");
+        }
+    }
+
+    #[tokio::test]
+    async fn staff_and_granted_users_commands_work_through_the_core() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        assert_eq!(
+            ask(&mut handle, Command::ListStaff).await,
+            Event::Staff {
+                items: vec![
+                    StaffMember { staff_id: "T01".into(), name: "林治療師".into() },
+                    StaffMember { staff_id: "T02".into(), name: "陳老師".into() },
+                ],
+            }
+        );
+        assert_eq!(
+            ask(&mut handle, Command::ListGrantedUsers { staff_id: "T01".into() }).await,
+            Event::Users { user_ids: vec!["K01".into(), "K02".into()] }
+        );
+        assert_eq!(
+            ask(&mut handle, Command::ListGrantedUsers { staff_id: "T02".into() }).await,
+            Event::Users { user_ids: vec!["K02".into(), "K03".into()] }
+        );
+        assert_eq!(
+            ask(&mut handle, Command::ListGrantedUsers { staff_id: "T99".into() }).await,
+            query_error("ListGrantedUsers", "找不到這位人員")
+        );
     }
 }

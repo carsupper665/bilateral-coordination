@@ -359,6 +359,12 @@ pub struct LeaderboardEntry {
     pub result: SessionResult,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaffMember {
+    pub staff_id: String,
+    pub name: String,
+}
+
 /// 成績最好的排法：先比命中，再比首次選對；兩項都相同並列同名次（1、1、3），並列依開始時間舊到新。
 pub(crate) fn rank_sessions(mut items: Vec<SessionResult>) -> Vec<(u32, SessionResult)> {
     items.sort_by(|a, b| {
@@ -456,6 +462,52 @@ pub(crate) async fn leaderboard(
         .into_iter()
         .map(|(rank, result)| LeaderboardEntry { rank, user_id: result.user_id.clone(), result })
         .collect())
+}
+
+pub(crate) async fn list_staff(db: &SqlitePool) -> Result<Vec<StaffMember>, Error> {
+    let rows = sqlx::query("SELECT staff_id, name FROM staff ORDER BY staff_id")
+        .fetch_all(db)
+        .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(StaffMember {
+                staff_id: row.try_get("staff_id")?,
+                name: row.try_get("name")?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn list_granted_users(db: &SqlitePool, staff_id: &str) -> Result<Vec<String>, Error> {
+    let exists = sqlx::query("SELECT 1 FROM staff WHERE staff_id = $1")
+        .bind(staff_id)
+        .fetch_optional(db)
+        .await?;
+    if exists.is_none() {
+        return Err("找不到這位人員".into());
+    }
+    let rows = sqlx::query("SELECT user_id FROM grants WHERE staff_id = $1 ORDER BY user_id")
+        .bind(staff_id)
+        .fetch_all(db)
+        .await?;
+    Ok(rows.iter().map(|row| row.try_get("user_id")).collect::<Result<_, _>>()?)
+}
+
+pub(crate) async fn has_grant(db: &SqlitePool, staff_id: &str, user_id: &str) -> Result<bool, Error> {
+    let row = sqlx::query("SELECT 1 FROM grants WHERE staff_id = $1 AND user_id = $2")
+        .bind(staff_id)
+        .bind(user_id)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.is_some())
+}
+
+pub(crate) async fn find_session(db: &SqlitePool, session_id: &str) -> Result<Option<SessionResult>, Error> {
+    let row = sqlx::query(&format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE session_id = $1"))
+        .bind(session_id)
+        .fetch_optional(db)
+        .await?;
+    row.as_ref().map(session_from_row).transpose()
 }
 
 #[cfg(test)]
@@ -825,5 +877,27 @@ mod tests {
         assert!(leaderboard(&db, timed).await.unwrap().is_empty());
         let other_settings = (Difficulty::Basic, Format::Trials, Some(20), None, 6000);
         assert_eq!(leaderboard(&db, other_settings).await.unwrap()[0].user_id, "E");
+    }
+
+    #[tokio::test]
+    async fn staff_and_grants_seed_data_and_queries() {
+        let db = memory().await;
+        assert_eq!(
+            list_staff(&db).await.unwrap(),
+            vec![
+                StaffMember { staff_id: "T01".into(), name: "林治療師".into() },
+                StaffMember { staff_id: "T02".into(), name: "陳老師".into() },
+            ]
+        );
+        assert_eq!(list_granted_users(&db, "T01").await.unwrap(), ["K01", "K02"]);
+        assert_eq!(list_granted_users(&db, "T02").await.unwrap(), ["K02", "K03"]);
+        assert_eq!(list_granted_users(&db, "T99").await.unwrap_err().to_string(), "找不到這位人員");
+        assert!(has_grant(&db, "T01", "K01").await.unwrap());
+        assert!(has_grant(&db, "T01", "K02").await.unwrap());
+        assert!(!has_grant(&db, "T01", "K03").await.unwrap());
+        assert!(!has_grant(&db, "T02", "K01").await.unwrap());
+        assert!(has_grant(&db, "T02", "K03").await.unwrap());
+        assert!(!has_grant(&db, "T99", "K01").await.unwrap());
+        assert_eq!(find_session(&db, "NOPE").await.unwrap(), None);
     }
 }

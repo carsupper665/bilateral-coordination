@@ -16,7 +16,8 @@
   - `GetSession` 回 `SessionDetail`（結算與逐題明細）；`CompareSessions` 回 `Comparable`，依「相同設定」分組，每組依開始時間舊到新。「相同設定」指難度、局長、題數、整局秒數、作答秒數五項都相同（`null` 與 `null` 視為相同），包含提前結束的場次，由 `status` 區分。
   - `GetPersonalBest` 回 `PersonalBest`：同一使用者、相同設定、已完成的場次中（不含這場本身）成績最好的一場，沒有時 `best` 為 `null`。`GetLeaderboard` 回 `Leaderboard`：每位使用者只列相同設定下最好的已完成場次。成績最好的排法：先比命中，再比首次選對；兩項都相同並列同名次（例如 1、1、3），並列時依開始時間舊到新；提前結束的場次不參加。
   - `GetGoalBadge`、`SetGoalBadge` 讀寫孩子選的下一個目標徽章（`"GardenRookie"`、`"SharpGuard"`、`"SideCaptain"` 或 `null`），每位使用者一個，可覆蓋，回 `GoalBadge`。
-  - 指令範例：`{"type":"ListUsers"}`、`{"type":"AddUser","user_id":"K01"}`、`{"type":"QuerySessions","user_id":"K01","from_ms":1700000000000,"to_ms":null,"difficulty":"Basic","format":null}`、`{"type":"GetSession","session_id":"S1700000000000"}`、`{"type":"CompareSessions","user_id":"K01","difficulty":null,"format":"Trials"}`、`{"type":"GetPersonalBest","session_id":"S1700000000000"}`、`{"type":"GetLeaderboard","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000}`、`{"type":"GetGoalBadge","user_id":"K01"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":"SharpGuard"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":null}`。
+  - `ListStaff` 回 `Staff`（專業人員清單，供畫面選擇目前登入者）；`ListGrantedUsers` 依 `staff_id` 回 `Users`（該人員有權限查詢的使用者代號清單，找不到人員時回 `QueryError`）。
+  - 指令範例：`{"type":"ListUsers"}`、`{"type":"AddUser","user_id":"K01"}`、`{"type":"QuerySessions","user_id":"K01","from_ms":1700000000000,"to_ms":null,"difficulty":"Basic","format":null}`、`{"type":"GetSession","session_id":"S1700000000000"}`、`{"type":"CompareSessions","user_id":"K01","difficulty":null,"format":"Trials"}`、`{"type":"GetPersonalBest","session_id":"S1700000000000"}`、`{"type":"GetLeaderboard","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000}`、`{"type":"GetGoalBadge","user_id":"K01"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":"SharpGuard"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":null}`、`{"type":"ListStaff"}`、`{"type":"ListGrantedUsers","staff_id":"T01"}`。
 
 ## 事件
 
@@ -75,12 +76,16 @@
 {"type":"SessionResult","session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":3}
 ```
 
-- **Users**、**Sessions**、**SessionDetail**、**Comparable**、**PersonalBest**、**Leaderboard**、**GoalBadge** 是上面各查詢指令的回應，`SessionResult` 欄位同上。遊戲結束時核心先寫入資料庫再送 `SessionResult`；這位使用者第一場完成的場次會在 `badges` 加 `"GardenRookie"`。
+- **Users**、**Staff**、**Sessions**、**SessionDetail**、**Comparable**、**PersonalBest**、**Leaderboard**、**GoalBadge** 是上面各查詢指令的回應，`SessionResult` 欄位同上。遊戲結束時核心先寫入資料庫再送 `SessionResult`；這位使用者第一場完成的場次會在 `badges` 加 `"GardenRookie"`。
 - **QueryError** 查詢或寫入失敗時送出，`request` 為指令名；遊戲結束寫入失敗時為 `"SaveSession"`，此時 `SessionResult` 照常送出（不含 `"GardenRookie"`），只是沒有存下來。
 
 
 ```json
 {"type":"Users","user_ids":["K01","K02"]}
+```
+
+```json
+{"type":"Staff","items":[{"staff_id":"T01","name":"林治療師"},{"staff_id":"T02","name":"陳老師"}]}
 ```
 
 ```json
