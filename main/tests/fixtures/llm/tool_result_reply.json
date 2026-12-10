@@ -1,0 +1,24 @@
+{
+  "status": 200,
+  "body": {
+    "id": "chatcmpl-23d8ddc9d03dd58c4e454491",
+    "object": "chat.completion",
+    "created": 1796913505,
+    "model": "claude-code-main",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "使用者 3 最近 2 場練習紀錄如下：\n\n| 日期 | 得分 |\n|------|------|\n| 2026-12-08 | 12 分 |\n| 2026-12-09 | 15 分 |\n\n**進步觀察：** 從 12 分進步到 15 分，提升了 3 分（+25%），表現有明顯進步，請繼續鼓勵小朋友保持練習！"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 6173,
+      "completion_tokens": 549,
+      "total_tokens": 6722
+    }
+  }
+}

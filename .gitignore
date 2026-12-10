@@ -4,3 +4,5 @@ data/
 .serena/
 ui/gen/
 __pycache__/
+llm_server/bin/
+*.db

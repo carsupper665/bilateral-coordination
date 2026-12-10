@@ -1,0 +1,24 @@
+{
+  "status": 200,
+  "body": {
+    "id": "chatcmpl-eaecd479304e65ada9707b53",
+    "object": "chat.completion",
+    "created": 1796913487,
+    "model": "claude-code-main",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "雙腳輪流踩踏能促進兒童的雙側協調能力、強化下肢肌力，並有助於建立正常的步態模式與平衡感。"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 5996,
+      "completion_tokens": 243,
+      "total_tokens": 6239
+    }
+  }
+}

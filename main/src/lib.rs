@@ -2,6 +2,7 @@ mod calibration;
 mod config;
 mod game;
 mod link;
+pub mod llm;
 mod pose;
 pub mod sensor;
 mod store;

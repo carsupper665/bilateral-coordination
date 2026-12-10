@@ -1,0 +1,10 @@
+{
+  "status": 401,
+  "body": {
+    "error": {
+      "message": "Valid runtime credentials are required.",
+      "type": "AUTHENTICATION_FAILED",
+      "code": "AUTHENTICATION_FAILED"
+    }
+  }
+}

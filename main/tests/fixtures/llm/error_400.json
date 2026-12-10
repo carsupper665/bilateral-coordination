@@ -1,0 +1,10 @@
+{
+  "status": 400,
+  "body": {
+    "error": {
+      "message": "messages must contain at least one message",
+      "type": "REQUEST_INVALID",
+      "code": "REQUEST_INVALID"
+    }
+  }
+}
