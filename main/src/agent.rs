@@ -16,6 +16,8 @@ pub const MIN_COMPLETION_RATIO: f64 = 0.5;
 pub const ERR_ACCESS_DENIED: &str = "無存取權";
 pub const ERR_NO_VALID_DATA: &str = "沒有有效資料";
 pub const ERR_TOO_MANY_ROUNDS: &str = "查詢步驟過多";
+/// 示範問題（錄 `tests/fixtures/agent/` 用）。
+pub const DEMO_QUESTION: &str = "請整理這兩次的命中題數、首次選對和左右反應時間，並指出缺少的資料";
 
 pub const SYSTEM_PROMPT: &str = "\
 你是兒童雙側協調踩踏系統的任務紀錄整理助理（本系統為篩檢與訓練輔助工具，非醫療器材）。請一律使用繁體中文（台灣用語）回答。\n\
@@ -54,6 +56,8 @@ pub struct AgentReply {
     pub facts: Vec<Fact>,
     pub limits: Vec<String>,
     pub error: Option<String>,
+    /// 最後一次 LLM 回覆的 model；還沒拿到回覆就出錯時為 null。
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +105,7 @@ impl ToolTrace {
     fn into_err(self, msg: impl Into<String>) -> AgentReply {
         AgentReply {
             used_sessions: self.used_sessions, text: None,
-            facts: self.facts, limits: self.limits, error: Some(msg.into()),
+            facts: self.facts, limits: self.limits, error: Some(msg.into()), model: None,
         }
     }
 }
@@ -233,36 +237,39 @@ pub async fn ask(
 
     let tool_defs = tools();
     let mut messages = initial_messages(user_id, &effective_scope, question);
+    let mut model = None;
+    let fail = |trace: ToolTrace, msg: &str, model: &Option<String>| AgentReply { model: model.clone(), ..trace.into_err(msg) };
     for round in 0..=MAX_TOOL_ROUNDS {
         let reply = match llm.chat(&messages, &tool_defs).await {
             Ok(r) => r,
-            Err(e) => return trace.into_err(e.to_string()),
+            Err(e) => return fail(trace, &e.to_string(), &model),
         };
+        model = Some(reply.model.clone());
         if reply.tool_calls.is_empty() {
             let text = reply.content.unwrap_or_default();
             if text.trim().is_empty() {
-                return trace.into_err("LLM 回應內容為空");
+                return fail(trace, "LLM 回應內容為空", &model);
             }
             return AgentReply {
                 used_sessions: trace.used_sessions, text: Some(text),
-                facts: trace.facts, limits: trace.limits, error: None,
+                facts: trace.facts, limits: trace.limits, error: None, model,
             };
         }
         if round == MAX_TOOL_ROUNDS {
-            return trace.into_err(ERR_TOO_MANY_ROUNDS);
+            return fail(trace, ERR_TOO_MANY_ROUNDS, &model);
         }
         messages.push(Message::Assistant { content: reply.content, tool_calls: reply.tool_calls.clone() });
         for call in reply.tool_calls {
             let content = match execute_tool(pool, staff_id, &call.name, &call.arguments, &mut trace).await {
                 Ok(val) => val.to_string(),
-                Err(ToolError::AccessDenied) => return trace.into_err(ERR_ACCESS_DENIED),
-                Err(ToolError::Db(e)) => return trace.into_err(e),
+                Err(ToolError::AccessDenied) => return fail(trace, ERR_ACCESS_DENIED, &model),
+                Err(ToolError::Db(e)) => return fail(trace, &e, &model),
                 Err(ToolError::InvalidArgs(msg)) => json!({"error": msg}).to_string(),
             };
             messages.push(Message::Tool { tool_call_id: call.id, content });
         }
     }
-    trace.into_err(ERR_TOO_MANY_ROUNDS)
+    fail(trace, ERR_TOO_MANY_ROUNDS, &model)
 }
 
 async fn validate_scope(
@@ -577,7 +584,7 @@ async fn tool_compare_history(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{game::{summarize, GameConfig}, Side, Source, TrialResult};
     use std::{sync::{atomic::{AtomicUsize, Ordering}, Arc}, time::Duration};
@@ -769,5 +776,130 @@ mod tests {
 
         let llm_err = ask(&db, &client, "T02", "K02", Scope::Sessions(vec!["S_K2".into()]), "整理").await;
         assert_eq!((hits.load(Ordering::SeqCst), llm_err.text.is_none(), llm_err.error.is_some()), (1, true, true));
+    }
+
+    /// 示範資料：K01 兩場相同設定（初階、題數制 10 題）的場次；第二場右側全部漏擊，右側反應時間缺值。
+    /// 錄回應（`tests/fixtures/agent/`）與之後重播都用這份資料，場次 ID 與時間固定。
+    pub(crate) async fn seed_demo(db: &SqlitePool) -> Vec<String> {
+        let c = cfg("K01", Difficulty::Basic, Format::Trials);
+        let s1 = [
+            (Side::Left, true, true, Some(820)), (Side::Right, true, true, Some(910)),
+            (Side::Left, true, false, Some(1040)), (Side::Right, true, true, Some(880)),
+            (Side::Left, true, true, Some(760)), (Side::Right, false, false, None),
+            (Side::Left, true, true, Some(700)), (Side::Right, true, false, Some(1150)),
+            (Side::Left, false, false, None), (Side::Right, true, true, Some(930)),
+        ];
+        let s2 = [
+            (Side::Left, true, true, Some(690)), (Side::Right, false, false, None),
+            (Side::Left, true, true, Some(720)), (Side::Right, false, false, None),
+            (Side::Left, true, false, Some(880)), (Side::Right, false, false, None),
+            (Side::Left, true, true, Some(650)), (Side::Right, false, false, None),
+            (Side::Left, true, true, Some(610)), (Side::Right, false, false, None),
+        ];
+        let mut ids = Vec::new();
+        for (sid, started, rows) in [("S_DEMO_1", 1_764_547_200_000_i64, s1), ("S_DEMO_2", 1_765_152_000_000_i64, s2)] {
+            let trials: Vec<_> = rows.iter().enumerate()
+                .map(|(i, &(side, hit, first, rt))| mk_trial(sid, i as u32 + 1, side, hit, first, rt)).collect();
+            save_custom(db, &c, sid, started, SessionStatus::Completed, None, &trials).await;
+            ids.push(sid.to_owned());
+        }
+        ids
+    }
+
+    /// 打真實 LLM 服務問示範問題（`LLM_CONTRACT=1` 才跑；位址、model、token 讀 `LLM_BASE_URL`、`LLM_MODEL`、`LLM_API_KEY`）。
+    #[tokio::test]
+    async fn real_agent_demo_question() {
+        if std::env::var("LLM_CONTRACT").as_deref() != Ok("1") {
+            eprintln!("略過：沒設 LLM_CONTRACT=1");
+            return;
+        }
+        let var = |name| std::env::var(name).unwrap_or_default();
+        let client = LlmClient::new(&var("LLM_BASE_URL"), &var("LLM_MODEL"), &var("LLM_API_KEY"), crate::llm::TIMEOUT).unwrap();
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        let reply = ask(&db, &client, "T01", "K01", Scope::Sessions(ids.clone()), DEMO_QUESTION).await;
+        eprintln!("AGENT_REPLY {}", serde_json::to_string(&reply).unwrap());
+        assert_eq!(reply.error, None);
+        assert!(reply.text.as_deref().is_some_and(|t| !t.trim().is_empty()));
+        assert!(ids.iter().all(|id| reply.used_sessions.contains(id)), "{:?}", reply.used_sessions);
+        assert!(reply.facts.iter().any(|f| f.session_id == "S_DEMO_2" && f.name == "右側反應時間" && f.value.is_none()));
+    }
+
+    /// 重播錄好的 LLM 回應：本機假伺服器依序回 `tests/fixtures/agent/` 的檔（用完就重複回最後一個），
+    /// 收到的 request body 依序存起來。只重播錄音，不手寫回應。
+    pub(crate) fn replay_server(files: &[&str]) -> (LlmClient, Arc<std::sync::Mutex<Vec<String>>>) {
+        let (url, requests) = replay_url(files);
+        (LlmClient::new(&url, "claude-code-main", "", Duration::from_secs(5)).unwrap(), requests)
+    }
+
+    /// 同 `replay_server`，回假伺服器網址（給要自己建 client 的測試，例如整個核心）。
+    pub(crate) fn replay_url(files: &[&str]) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let responses: Vec<(u16, String)> = files.iter().map(|f| {
+            let path = format!("{}/tests/fixtures/agent/{f}", env!("CARGO_MANIFEST_DIR"));
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            (v["status"].as_u64().unwrap() as u16, v["body"].to_string())
+        }).collect();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().flatten().enumerate() {
+                let mut reader = BufReader::new(stream);
+                let (mut line, mut len) = (String::new(), 0usize);
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") { len = v.trim().parse().unwrap_or(0); }
+                }
+                let mut body = vec![0u8; len];
+                if reader.read_exact(&mut body).is_err() { continue; }
+                seen.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+                let (status, resp) = &responses[i.min(responses.len() - 1)];
+                let mut stream = reader.into_inner();
+                let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len());
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), requests)
+    }
+
+    #[tokio::test]
+    async fn replayed_demo_round_trip_returns_sessions_facts_limits_and_text() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        let (client, requests) = replay_server(&["demo_1_response.json", "demo_2_response.json"]);
+        let reply = ask(&db, &client, "T01", "K01", Scope::Sessions(ids), DEMO_QUESTION).await;
+
+        assert_eq!(reply.error, None);
+        assert_eq!(reply.used_sessions, ["S_DEMO_1", "S_DEMO_2"]);
+        assert_eq!(reply.limits, ["場次 S_DEMO_2 無右側首次選對紀錄，缺少右側反應時間"]);
+        assert_eq!(reply.model.as_deref(), Some("claude-code-main"));
+        assert_eq!(reply.facts.len(), 14);
+        let fact = |sid: &str, name: &str| reply.facts.iter().find(|f| f.session_id == sid && f.name == name).unwrap().value;
+        assert_eq!((fact("S_DEMO_1", "命中題數"), fact("S_DEMO_2", "命中題數")), (Some(8.0), Some(5.0)));
+        assert_eq!((fact("S_DEMO_2", "左側反應時間"), fact("S_DEMO_2", "右側反應時間")), (Some(667.5), None));
+        assert!(reply.facts.iter().all(|f| f.questions == 10));
+        let recorded: Value = serde_json::from_str(&std::fs::read_to_string(
+            format!("{}/tests/fixtures/agent/demo_2_response.json", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap();
+        assert_eq!(reply.text.as_deref(), recorded["body"]["choices"][0]["message"]["content"].as_str());
+
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let second: Value = serde_json::from_str(&reqs[1]).unwrap();
+        let tool_ids: Vec<_> = second["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool").map(|m| m["tool_call_id"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(tool_ids, ["call_get_metrics_1", "call_check_quality_1"]);
+    }
+
+    #[tokio::test]
+    async fn replayed_endless_tool_calls_stop_at_round_limit() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        let (client, requests) = replay_server(&["demo_1_response.json"]);
+        let reply = ask(&db, &client, "T01", "K01", Scope::Sessions(ids), DEMO_QUESTION).await;
+        assert_eq!((reply.error.as_deref(), reply.text), (Some(ERR_TOO_MANY_ROUNDS), None));
+        assert_eq!(reply.model.as_deref(), Some("claude-code-main"));
+        assert_eq!(requests.lock().unwrap().len(), MAX_TOOL_ROUNDS + 1);
     }
 }

@@ -1,0 +1,42 @@
+{
+  "status": 200,
+  "body": {
+    "id": "chatcmpl-97db7c6109686ac3210dec35",
+    "object": "chat.completion",
+    "created": 1796918869,
+    "model": "claude-code-main",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_get_metrics_1",
+              "type": "function",
+              "function": {
+                "name": "get_metrics",
+                "arguments": "{\"session_ids\":[\"S_DEMO_1\",\"S_DEMO_2\"]}"
+              }
+            },
+            {
+              "id": "call_check_quality_1",
+              "type": "function",
+              "function": {
+                "name": "check_quality",
+                "arguments": "{\"session_ids\":[\"S_DEMO_1\",\"S_DEMO_2\"]}"
+              }
+            }
+          ]
+        },
+        "finish_reason": "tool_calls"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 7035,
+      "completion_tokens": 597,
+      "total_tokens": 7632
+    }
+  }
+}

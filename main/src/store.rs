@@ -1,5 +1,6 @@
 use crate::{
     game::{summarize, GameConfig},
+    summary::{AiDraft, DraftStatus, Review, NOTICE},
     Calibration, Difficulty, Error, Format, SessionResult, SessionStatus, Side, Source, TrialResult,
 };
 use serde::{Deserialize, Serialize};
@@ -500,6 +501,100 @@ pub(crate) async fn has_grant(db: &SqlitePool, staff_id: &str, user_id: &str) ->
         .fetch_optional(db)
         .await?;
     Ok(row.is_some())
+}
+
+/// 草稿 ID：開局時間毫秒＋奈秒尾數，避免同一毫秒撞號。
+pub(crate) fn new_draft_id(now_ms: i64) -> String {
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    format!("D{now_ms}-{nonce:09}")
+}
+
+pub(crate) async fn save_draft(db: &SqlitePool, d: &AiDraft) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO drafts (draft_id, user_id, staff_id, question, used_sessions, text, facts, limits,
+         unverified_numbers, model, created_at_ms) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+    )
+    .bind(&d.draft_id)
+    .bind(&d.user_id)
+    .bind(&d.staff_id)
+    .bind(&d.question)
+    .bind(serde_json::to_string(&d.used_sessions)?)
+    .bind(&d.text)
+    .bind(serde_json::to_string(&d.facts)?)
+    .bind(serde_json::to_string(&d.limits)?)
+    .bind(serde_json::to_string(&d.unverified_numbers)?)
+    .bind(&d.model)
+    .bind(d.created_at_ms)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn add_review(db: &SqlitePool, draft_id: &str, r: &Review) -> Result<(), Error> {
+    sqlx::query("INSERT INTO draft_reviews (draft_id, staff_id, edited_text, approved, at_ms) VALUES ($1, $2, $3, $4, $5)")
+        .bind(draft_id)
+        .bind(&r.staff_id)
+        .bind(&r.edited_text)
+        .bind(r.approved)
+        .bind(r.at_ms)
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn draft_from_row(db: &SqlitePool, row: &sqlx::sqlite::SqliteRow) -> Result<AiDraft, Error> {
+    let draft_id: String = row.try_get("draft_id")?;
+    let reviews = sqlx::query("SELECT staff_id, edited_text, approved, at_ms FROM draft_reviews WHERE draft_id = $1 ORDER BY review_id")
+        .bind(&draft_id)
+        .fetch_all(db)
+        .await?
+        .iter()
+        .map(|r| {
+            Ok(Review {
+                staff_id: r.try_get("staff_id")?,
+                edited_text: r.try_get("edited_text")?,
+                approved: r.try_get("approved")?,
+                at_ms: r.try_get("at_ms")?,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    let json = |col: &str| -> Result<String, Error> { Ok(row.try_get(col)?) };
+    Ok(AiDraft {
+        draft_id,
+        user_id: row.try_get("user_id")?,
+        staff_id: row.try_get("staff_id")?,
+        status: if reviews.iter().any(|r| r.approved) { DraftStatus::Approved } else { DraftStatus::Pending },
+        question: row.try_get("question")?,
+        used_sessions: serde_json::from_str(&json("used_sessions")?)?,
+        text: row.try_get("text")?,
+        facts: serde_json::from_str(&json("facts")?)?,
+        limits: serde_json::from_str(&json("limits")?)?,
+        unverified_numbers: serde_json::from_str(&json("unverified_numbers")?)?,
+        model: row.try_get("model")?,
+        notice: NOTICE.into(),
+        created_at_ms: row.try_get("created_at_ms")?,
+        reviews,
+    })
+}
+
+pub(crate) async fn get_draft(db: &SqlitePool, draft_id: &str) -> Result<Option<AiDraft>, Error> {
+    match sqlx::query("SELECT * FROM drafts WHERE draft_id = $1").bind(draft_id).fetch_optional(db).await? {
+        Some(row) => Ok(Some(draft_from_row(db, &row).await?)),
+        None => Ok(None),
+    }
+}
+
+/// 某位使用者的草稿，新到舊。
+pub(crate) async fn list_drafts(db: &SqlitePool, user_id: &str) -> Result<Vec<AiDraft>, Error> {
+    let rows = sqlx::query("SELECT * FROM drafts WHERE user_id = $1 ORDER BY created_at_ms DESC, draft_id DESC")
+        .bind(user_id)
+        .fetch_all(db)
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push(draft_from_row(db, row).await?);
+    }
+    Ok(out)
 }
 
 pub(crate) async fn find_session(db: &SqlitePool, session_id: &str) -> Result<Option<SessionResult>, Error> {

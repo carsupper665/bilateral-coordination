@@ -7,6 +7,7 @@ pub mod llm;
 mod pose;
 pub mod sensor;
 mod store;
+pub mod summary;
 mod trigger;
 
 pub use calibration::{Calibration, Channel};
@@ -23,6 +24,7 @@ pub use pose::PoseQuality;
 use sensor::{DecodeStats, Decoder, SensorFrame};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
+use summary::AiDraft;
 pub use store::{ComparableGroup, LeaderboardEntry, StaffMember};
 use std::{
     path::PathBuf,
@@ -82,6 +84,13 @@ pub enum Command {
     SetGoalBadge { user_id: String, badge: Option<String> },
     ListStaff,
     ListGrantedUsers { staff_id: String },
+    GenerateDraft {
+        request_id: String, staff_id: String, user_id: String,
+        session_ids: Option<Vec<String>>, from_ms: Option<i64>, to_ms: Option<i64>, question: String,
+    },
+    ReviewDraft { draft_id: String, staff_id: String, edited_text: Option<String>, approve: bool },
+    ListDrafts { user_id: String },
+    GetDraft { draft_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,6 +153,9 @@ pub enum Event {
     Leaderboard { items: Vec<LeaderboardEntry> },
     GoalBadge { user_id: String, badge: Option<String> },
     Staff { items: Vec<StaffMember> },
+    Draft { request_id: Option<String>, draft: AiDraft },
+    Drafts { items: Vec<AiDraft> },
+    DraftError { request_id: String, error: String },
     QueryError { request: String, error: String },
 }
 
@@ -170,9 +182,13 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
         None => (None, Some("未設定姿態模型".into())),
     };
 
+    let llm_client = llm::LlmClient::new(&config.llm_base_url, &config.llm_model, &config.llm_api_key, llm::TIMEOUT)
+        .map(Arc::new)
+        .map_err(|e| e.to_string());
     event_tx.send(calibration.status(None)).await?;
     tokio::spawn(async move {
         let mut state = StreamState::new(pose_worker, pose_error, calibration.db.clone());
+        state.llm = llm_client;
         loop {
             let deadline = calibration.active.as_ref().map(|(_, deadline)| *deadline);
             let stale_deadline = state.link.deadline();
@@ -297,6 +313,8 @@ struct StreamState {
     right_pressed: bool,
     game: Option<GameSession>,
     game_meta: Option<GameMeta>,
+    /// 摘要草稿用的 LLM client；沒設定時存錯誤訊息。
+    llm: Result<Arc<llm::LlmClient>, String>,
 }
 
 /// 開局時記下、結算時填進 `SessionResult` 的資料。
@@ -347,6 +365,10 @@ async fn save_finished(db: &SqlitePool, trials: &[TrialResult], outs: &mut [Game
         }
         Err(error) => Some(Event::QueryError { request: "SaveSession".into(), error: error.to_string() }),
     }
+}
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 async fn run_query(db: &SqlitePool, command: Command) -> Event {
@@ -412,6 +434,24 @@ async fn run_query(db: &SqlitePool, command: Command) -> Event {
                 .await
                 .map(|user_ids| Event::Users { user_ids }),
         ),
+        Command::ReviewDraft { draft_id, staff_id, edited_text, approve } => (
+            "ReviewDraft",
+            summary::review(db, &draft_id, &staff_id, edited_text, approve, unix_now_ms())
+                .await
+                .map(|draft| Event::Draft { request_id: None, draft }),
+        ),
+        Command::ListDrafts { user_id } => (
+            "ListDrafts",
+            store::list_drafts(db, &user_id).await.map(|items| Event::Drafts { items }),
+        ),
+        Command::GetDraft { draft_id } => (
+            "GetDraft",
+            match store::get_draft(db, &draft_id).await {
+                Ok(Some(draft)) => Ok(Event::Draft { request_id: None, draft }),
+                Ok(None) => Err(summary::ERR_NOT_FOUND.into()),
+                Err(error) => Err(error),
+            },
+        ),
         other => return Event::GameError { error: format!("不是查詢指令：{other:?}") },
     };
     result.unwrap_or_else(|error| Event::QueryError { request: request.into(), error: error.to_string() })
@@ -437,6 +477,7 @@ impl StreamState {
             right_pressed: false,
             game: None,
             game_meta: None,
+            llm: Err(llm::LlmError::NotConfigured.to_string()),
         }
     }
 
@@ -655,6 +696,23 @@ async fn handle_command(
         }
         Command::EndGame => {
             step_or_no_game(state, events, GameInput::End).await?;
+        }
+        Command::GenerateDraft { request_id, staff_id, user_id, session_ids, from_ms, to_ms, question } => {
+            // 摘要要等 LLM，在獨立 task 跑，不擋主迴圈。
+            let (db, llm, events) = (state.db.clone(), state.llm.clone(), events.clone());
+            tokio::spawn(async move {
+                let result = match (llm, summary::scope(session_ids, from_ms, to_ms)) {
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                    (Ok(llm), Ok(scope)) => {
+                        summary::generate(&db, &llm, &staff_id, &user_id, scope, &question, unix_now_ms()).await
+                    }
+                };
+                let event = match result {
+                    Ok(draft) => Event::Draft { request_id: Some(request_id), draft },
+                    Err(error) => Event::DraftError { request_id, error },
+                };
+                let _ = events.send(event).await;
+            });
         }
         query => {
             let event = run_query(&calibration.db, query).await;
@@ -2265,5 +2323,114 @@ mod tests {
             ask(&mut handle, Command::ListGrantedUsers { staff_id: "T99".into() }).await,
             query_error("ListGrantedUsers", "找不到這位人員")
         );
+    }
+
+    const DRAFT_JSON: &str = r#"{"type":"Draft","request_id":"r1","draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Pending","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[]}}"#;
+
+    #[test]
+    fn draft_commands_and_events_json_match_the_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"GenerateDraft","request_id":"r1","staff_id":"T01","user_id":"K01","session_ids":["S_DEMO_1","S_DEMO_2"],"from_ms":null,"to_ms":null,"question":"請整理這兩次的命中題數"}"#,
+            r#"{"type":"GenerateDraft","request_id":"r2","staff_id":"T01","user_id":"K01","session_ids":null,"from_ms":1765000000000,"to_ms":null,"question":"整理這週的紀錄"}"#,
+            r#"{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":null,"approve":true}"#,
+            r#"{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":"修改後的文字","approve":false}"#,
+            r#"{"type":"ListDrafts","user_id":"K01"}"#,
+            r#"{"type":"GetDraft","draft_id":"D1765400000000-000000001"}"#,
+        ] {
+            let command: Command = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert!(docs.contains(json), "missing command in ui-api.md: {json}");
+        }
+        for json in [
+            DRAFT_JSON,
+            r#"{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Approved","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":null,"approved":true,"at_ms":1765400100000}]}}"#,
+            r#"{"type":"Drafts","items":[]}"#,
+            r#"{"type":"DraftError","request_id":"r1","error":"無存取權"}"#,
+            r#"{"type":"DraftError","request_id":"r1","error":"LLM 服務尚未設定"}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json), "missing event in ui-api.md: {json}");
+        }
+    }
+
+    fn generate_cmd(request_id: &str, staff_id: &str, session_ids: Option<Vec<String>>, from_ms: Option<i64>) -> Command {
+        Command::GenerateDraft {
+            request_id: request_id.into(), staff_id: staff_id.into(), user_id: "K01".into(),
+            session_ids, from_ms, to_ms: None, question: agent::DEMO_QUESTION.into(),
+        }
+    }
+
+    async fn recv_draft_result(handle: &mut Handle) -> Event {
+        loop {
+            match handle.events.recv().await.unwrap() {
+                e @ (Event::Draft { .. } | Event::DraftError { .. }) => return e,
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn draft_commands_without_llm_config_return_errors() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        handle.commands.send(generate_cmd("r1", "T01", None, None)).await.unwrap();
+        assert_eq!(
+            recv_draft_result(&mut handle).await,
+            Event::DraftError { request_id: "r1".into(), error: "LLM 服務尚未設定".into() }
+        );
+        assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into() }).await, Event::Drafts { items: vec![] });
+        assert_eq!(
+            ask(&mut handle, Command::GetDraft { draft_id: "D_NONE".into() }).await,
+            query_error("GetDraft", "找不到這份草稿")
+        );
+        let review = Command::ReviewDraft { draft_id: "D_NONE".into(), staff_id: "T01".into(), edited_text: None, approve: true };
+        assert_eq!(ask(&mut handle, review).await, query_error("ReviewDraft", "找不到這份草稿"));
+    }
+
+    #[tokio::test]
+    async fn replayed_draft_flow_through_the_core() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("t15-{}-{nonce}.sqlite", std::process::id()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let seed_db = store::connect(&url, false).await.unwrap();
+        let _ = store::add_user(&seed_db, "K01").await;
+        let ids = agent::tests::seed_demo(&seed_db).await;
+        seed_db.close().await;
+        let (llm_url, _) = agent::tests::replay_url(&["demo_1_response.json", "demo_2_response.json"]);
+        let mut handle = spawn(Config {
+            database_url: url,
+            llm_base_url: llm_url,
+            llm_model: "claude-code-main".into(),
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+
+        handle.commands.send(generate_cmd("r1", "T02", Some(ids.clone()), None)).await.unwrap();
+        assert_eq!(recv_draft_result(&mut handle).await, Event::DraftError { request_id: "r1".into(), error: "無存取權".into() });
+        handle.commands.send(generate_cmd("r2", "T01", Some(ids.clone()), Some(1))).await.unwrap();
+        assert_eq!(
+            recv_draft_result(&mut handle).await,
+            Event::DraftError { request_id: "r2".into(), error: summary::ERR_SCOPE_BOTH.into() }
+        );
+
+        handle.commands.send(generate_cmd("r3", "T01", Some(ids), None)).await.unwrap();
+        let Event::Draft { request_id, draft } = recv_draft_result(&mut handle).await else { panic!("expected Draft") };
+        assert_eq!(request_id.as_deref(), Some("r3"));
+        assert_eq!((draft.status, draft.used_sessions.len(), draft.facts.len()), (summary::DraftStatus::Pending, 2, 14));
+        assert!(draft.unverified_numbers.is_empty());
+
+        let review = |staff: &str| Command::ReviewDraft { draft_id: draft.draft_id.clone(), staff_id: staff.into(), edited_text: None, approve: true };
+        assert_eq!(ask(&mut handle, review("T02")).await, query_error("ReviewDraft", "無存取權"));
+        let Event::Draft { request_id: None, draft: approved } = ask(&mut handle, review("T01")).await else { panic!("expected Draft") };
+        assert_eq!((approved.status, approved.reviews.len(), approved.text == draft.text), (summary::DraftStatus::Approved, 1, true));
+        assert_eq!(
+            ask(&mut handle, Command::GetDraft { draft_id: draft.draft_id.clone() }).await,
+            Event::Draft { request_id: None, draft: approved.clone() }
+        );
+        assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into() }).await, Event::Drafts { items: vec![approved] });
+        drop(handle);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -17,6 +17,9 @@
   - `GetPersonalBest` 回 `PersonalBest`：同一使用者、相同設定、已完成的場次中（不含這場本身）成績最好的一場，沒有時 `best` 為 `null`。`GetLeaderboard` 回 `Leaderboard`：每位使用者只列相同設定下最好的已完成場次。成績最好的排法：先比命中，再比首次選對；兩項都相同並列同名次（例如 1、1、3），並列時依開始時間舊到新；提前結束的場次不參加。
   - `GetGoalBadge`、`SetGoalBadge` 讀寫孩子選的下一個目標徽章（`"GardenRookie"`、`"SharpGuard"`、`"SideCaptain"` 或 `null`），每位使用者一個，可覆蓋，回 `GoalBadge`。
   - `ListStaff` 回 `Staff`（專業人員清單，供畫面選擇目前登入者）；`ListGrantedUsers` 依 `staff_id` 回 `Users`（該人員有權限查詢的使用者代號清單，找不到人員時回 `QueryError`）。
+  - **摘要草稿**：`GenerateDraft` 請 AI 依任務紀錄整理繁體中文草稿，回 `Draft`（`request_id` 帶回原值）或 `DraftError`。`session_ids` 與日期區間（`from_ms`、`to_ms`）擇一，兩個都給回錯誤；`session_ids` 為 `null` 時依日期區間（都是 `null` 表示不限）。要等 AI，可能數十秒，核心在背景跑，不擋其他指令。只有對該 `user_id` 有授權的 `staff_id` 能產生（同 `ListGrantedUsers`）。草稿一律先是 `"Pending"`（待審核）。
+  - `ReviewDraft` 審核草稿：`edited_text` 為 `null` 表示照原稿，`approve: true` 變 `"Approved"`（已確認）。每次審核新增一筆 `reviews`，原稿 `text` 永遠不變；已確認的草稿不能再審核。對該使用者沒授權回「無存取權」。回 `Draft`（`request_id` 為 `null`）。`ListDrafts` 依 `user_id` 回 `Drafts`（新到舊）；`GetDraft` 回 `Draft`。這三個失敗回 `QueryError`（例如「找不到這份草稿」「草稿已確認，不能再審核」「無存取權」）。
+  - 草稿指令範例：`{"type":"GenerateDraft","request_id":"r1","staff_id":"T01","user_id":"K01","session_ids":["S_DEMO_1","S_DEMO_2"],"from_ms":null,"to_ms":null,"question":"請整理這兩次的命中題數"}`、`{"type":"GenerateDraft","request_id":"r2","staff_id":"T01","user_id":"K01","session_ids":null,"from_ms":1765000000000,"to_ms":null,"question":"整理這週的紀錄"}`、`{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":null,"approve":true}`、`{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":"修改後的文字","approve":false}`、`{"type":"ListDrafts","user_id":"K01"}`、`{"type":"GetDraft","draft_id":"D1765400000000-000000001"}`。
   - 指令範例：`{"type":"ListUsers"}`、`{"type":"AddUser","user_id":"K01"}`、`{"type":"QuerySessions","user_id":"K01","from_ms":1700000000000,"to_ms":null,"difficulty":"Basic","format":null}`、`{"type":"GetSession","session_id":"S1700000000000"}`、`{"type":"CompareSessions","user_id":"K01","difficulty":null,"format":"Trials"}`、`{"type":"GetPersonalBest","session_id":"S1700000000000"}`、`{"type":"GetLeaderboard","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000}`、`{"type":"GetGoalBadge","user_id":"K01"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":"SharpGuard"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":null}`、`{"type":"ListStaff"}`、`{"type":"ListGrantedUsers","staff_id":"T01"}`。
 
 ## 事件
@@ -79,6 +82,29 @@
 ```
 
 - **Users**、**Staff**、**Sessions**、**SessionDetail**、**Comparable**、**PersonalBest**、**Leaderboard**、**GoalBadge** 是上面各查詢指令的回應，`SessionResult` 欄位同上。遊戲結束時核心先寫入資料庫再送 `SessionResult`；這位使用者第一場完成的場次會在 `badges` 加 `"GardenRookie"`。
+- **Draft** 一份摘要草稿（`GenerateDraft`、`ReviewDraft`、`GetDraft` 的回應）。`draft` 欄位：`draft_id`、`user_id`、`staff_id`（產生者）、`status`（`"Pending"` 待審核／`"Approved"` 已確認）、`question`、`used_sessions`（AI 實際讀到的場次）、`text`（AI 原稿，不改）、`facts`（後端算出的數值：`name`、`value`（缺值 `null`）、`unit`、`session_id`、`questions` 完成題數）、`limits`（資料不足、異常排除等限制）、`unverified_numbers`（原稿裡在 `facts` 查不到的數字，四捨五入到該數字的小數位數比對；場次 ID 裡的數字不算；會誤報日期、「第 3 題」這類，由審核者判斷）、`model`、`notice`（固定提醒，畫面要顯示）、`created_at_ms`、`reviews`（`staff_id`、`edited_text`、`approved`、`at_ms`，舊到新；最新的修改內容以最後一筆有 `edited_text` 的為準）。
+- **Drafts** `ListDrafts` 的回應。**DraftError** `GenerateDraft` 失敗（無存取權、沒有有效資料、場次與日期區間只能擇一、LLM 未設定或出錯），不會產生草稿。
+
+```json
+{"type":"Draft","request_id":"r1","draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Pending","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[]}}
+```
+
+```json
+{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Approved","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":null,"approved":true,"at_ms":1765400100000}]}}
+```
+
+```json
+{"type":"Drafts","items":[]}
+```
+
+```json
+{"type":"DraftError","request_id":"r1","error":"無存取權"}
+```
+
+```json
+{"type":"DraftError","request_id":"r1","error":"LLM 服務尚未設定"}
+```
+
 - **QueryError** 查詢或寫入失敗時送出，`request` 為指令名；遊戲結束寫入失敗時為 `"SaveSession"`，此時 `SessionResult` 照常送出（不含 `"GardenRookie"`），只是沒有存下來。
 
 

@@ -1,0 +1,159 @@
+{
+  "messages": [
+    {
+      "content": "你是兒童雙側協調踩踏系統的任務紀錄整理助理（本系統為篩檢與訓練輔助工具，非醫療器材）。請一律使用繁體中文（台灣用語）回答。\n規則：\n1. 必須呼叫工具取得場次、指標、資料品質或歷史比較結果；所有數值與前後差異皆由工具計算，嚴禁自行計算、推估或編造工具未提供的數字。\n2. 引用數值時須附單位、來源場次 ID 與完成題數；缺值（null）必須如實說明缺少該項資料，不可用 0 代替。\n3. 不同遊戲設定（難度、局長、題數、整局時間、作答時間）的場次必須分開呈現，不可混算。\n4. 若工具標出異常場次或資料限制，須清楚說明異常排除理由與限制。\n5. 僅整理任務紀錄，不得寫出醫療診斷、療效或治癒宣稱；診斷與訓練調整由專業人員判斷。",
+      "role": "system"
+    },
+    {
+      "content": "使用者代號：K01\n查詢範圍：指定場次 ID：S_DEMO_1, S_DEMO_2\n問題：請整理這兩次的命中題數、首次選對和左右反應時間，並指出缺少的資料",
+      "role": "user"
+    }
+  ],
+  "model": "claude-code-main",
+  "tools": [
+    {
+      "function": {
+        "description": "查詢使用者的練習場次清單、遊戲設定、完成題數與是否異常",
+        "name": "query_sessions",
+        "parameters": {
+          "properties": {
+            "difficulty": {
+              "description": "難度",
+              "enum": [
+                "Basic",
+                "Advanced"
+              ],
+              "type": "string"
+            },
+            "format": {
+              "description": "局長模式",
+              "enum": [
+                "Trials",
+                "Timed"
+              ],
+              "type": "string"
+            },
+            "from_ms": {
+              "description": "起始開局時間（Unix 毫秒，含）",
+              "type": "integer"
+            },
+            "session_ids": {
+              "description": "指定場次 ID 清單",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "to_ms": {
+              "description": "結束開局時間（Unix 毫秒，含）",
+              "type": "integer"
+            },
+            "user_id": {
+              "description": "使用者代號",
+              "type": "string"
+            }
+          },
+          "required": [
+            "user_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "查詢指定場次的各項表現指標（命中、首次選對、漏擊、左右命中、左右反應時間），附單位、來源場次 ID 與完成題數",
+        "name": "get_metrics",
+        "parameters": {
+          "properties": {
+            "session_ids": {
+              "description": "場次 ID 清單",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "session_ids"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "檢查指定場次的資料品質、是否為異常場次及排除理由、資料來源、校正版本與缺少的資料",
+        "name": "check_quality",
+        "parameters": {
+          "properties": {
+            "session_ids": {
+              "description": "場次 ID 清單",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "session_ids"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    },
+    {
+      "function": {
+        "description": "依相同遊戲設定分組比較歷史場次，排除異常場次並由後端計算各場數值與前後差異",
+        "name": "compare_history",
+        "parameters": {
+          "properties": {
+            "difficulty": {
+              "description": "難度",
+              "enum": [
+                "Basic",
+                "Advanced"
+              ],
+              "type": "string"
+            },
+            "format": {
+              "description": "局長模式",
+              "enum": [
+                "Trials",
+                "Timed"
+              ],
+              "type": "string"
+            },
+            "from_ms": {
+              "description": "起始開局時間（Unix 毫秒，含）",
+              "type": "integer"
+            },
+            "session_ids": {
+              "description": "指定場次 ID 清單",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "to_ms": {
+              "description": "結束開局時間（Unix 毫秒，含）",
+              "type": "integer"
+            },
+            "user_id": {
+              "description": "使用者代號",
+              "type": "string"
+            }
+          },
+          "required": [
+            "user_id"
+          ],
+          "type": "object"
+        }
+      },
+      "type": "function"
+    }
+  ]
+}

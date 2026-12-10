@@ -1,0 +1,24 @@
+{
+  "status": 200,
+  "body": {
+    "id": "chatcmpl-f3424b3229fab37507ad9e87",
+    "object": "chat.completion",
+    "created": 1796918891,
+    "model": "claude-code-main",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "以下為場次 **S_DEMO_1** 與 **S_DEMO_2** 的指標整理（資料來源：Simulated，校正版本：v2，兩場均已完成，非異常場次）：\n\n---\n\n## S_DEMO_1（完成題數：10 題）\n\n| 指標 | 數值 |\n|------|------|\n| 命中題數 | 8 題 |\n| 首次選對 | 6 題 |\n| 左側反應時間 | 760.0 ms |\n| 右側反應時間 | 約 906.7 ms |\n\n> 資料完整，無缺漏。\n\n---\n\n## S_DEMO_2（完成題數：10 題）\n\n| 指標 | 數值 |\n|------|------|\n| 命中題數 | 5 題 |\n| 首次選對 | 4 題 |\n| 左側反應時間 | 667.5 ms |\n| 右側反應時間 | **缺少資料（null）** |\n\n> **資料限制說明：** 場次 S_DEMO_2 無右側首次選對紀錄，因此缺少右側反應時間，不可以 0 代替。\n\n---\n\n## 資料完整性摘要\n\n- **S_DEMO_1**：所有指標完整，無異常。\n- **S_DEMO_2**：右側反應時間缺失，原因為該場次無右側首次選對紀錄；其餘指標完整，非異常場次。\n\n如需進一步比較兩場次歷史趨勢，可使用歷史比較功能（需確認兩場遊戲設定相同）。"
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 8132,
+      "completion_tokens": 1580,
+      "total_tokens": 9712
+    }
+  }
+}
