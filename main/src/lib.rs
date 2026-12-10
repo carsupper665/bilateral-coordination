@@ -1,6 +1,7 @@
 mod calibration;
 mod config;
 mod link;
+mod pose;
 pub mod sensor;
 mod store;
 mod trigger;
@@ -10,8 +11,14 @@ use calibration::{Sampling, TIMEOUT};
 pub use config::Config;
 use link::Link;
 pub use link::LinkState;
+use pose::PoseEngine;
+pub use pose::PoseQuality;
 use sensor::{DecodeStats, Decoder, SensorFrame};
 use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::{mpsc::{sync_channel, SyncSender, TrySendError}, Arc, Mutex},
+};
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 pub use trigger::Side;
@@ -40,6 +47,18 @@ pub enum Event {
     DeviceStatus {
         serial_inputs: u64,
         camera_inputs: u64,
+        pose_frames: u64,
+        camera_dropped: u64,
+        pose_error: Option<String>,
+    },
+    Pose {
+        frame_id: u64,
+        capture_us: u64,
+        width: u32,
+        height: u32,
+        keypoints: Option<[[f32; 3]; 17]>,
+        quality: PoseQuality,
+        infer_ms: u64,
     },
     CalibrationStatus {
         current: Option<Calibration>,
@@ -78,10 +97,19 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
     let (inputs, mut input_rx) = mpsc::channel(32);
     let (commands, mut command_rx) = mpsc::channel(32);
     let (event_tx, events) = mpsc::channel(32);
+    let (pose_tx, mut pose_rx) = mpsc::channel(8);
+    let (pose_worker, pose_error) = match config.pose_model {
+        Some(path) => (Some(spawn_pose_worker(path, config.pose_cpu_only, pose_tx)), None),
+        None => (None, Some("未設定姿態模型".into())),
+    };
 
     event_tx.send(calibration.status(None)).await?;
     tokio::spawn(async move {
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            pose_worker,
+            pose_error,
+            ..StreamState::default()
+        };
         loop {
             let deadline = calibration.active.as_ref().map(|(_, deadline)| *deadline);
             let stale_deadline = state.link.deadline();
@@ -99,6 +127,11 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                         {
                             break;
                         }
+                    }
+                }
+                Some(output) = pose_rx.recv() => {
+                    if process_pose(output, &mut state, &event_tx).await.is_err() {
+                        break;
                     }
                 }
                 Some(input) = input_rx.recv() => {
@@ -137,9 +170,17 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                             }
                         }
                     }
+                    while let Ok(output) = pose_rx.try_recv() {
+                        if process_pose(output, &mut state, &event_tx).await.is_err() {
+                            return;
+                        }
+                    }
                     let status = Event::DeviceStatus {
                         serial_inputs: state.serial_inputs,
                         camera_inputs: state.camera_inputs,
+                        pose_frames: state.pose_frames,
+                        camera_dropped: state.camera_dropped,
+                        pose_error: state.pose_error.clone(),
                     };
                     let link = Event::Link { state: state.link.state() };
                     if event_tx.send(status).await.is_err()
@@ -204,8 +245,78 @@ struct StreamState {
     decoder: Decoder,
     serial_inputs: u64,
     camera_inputs: u64,
+    pose_frames: u64,
+    camera_dropped: u64,
+    pose_error: Option<String>,
+    pose_worker: Option<PoseChannel>,
     link: Link,
     trigger: Trigger,
+}
+
+type FrameJob = (u64, u64, Vec<u8>);
+type PoseMsg = Result<Box<Event>, (String, bool)>;
+type PoseChannel = (Arc<Mutex<Option<FrameJob>>>, SyncSender<()>);
+
+fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -> PoseChannel {
+    let latest = Arc::new(Mutex::new(None::<FrameJob>));
+    let shared = Arc::clone(&latest);
+    let (wake_tx, wake_rx) = sync_channel(1);
+    std::thread::spawn(move || {
+        let mut engine = match PoseEngine::load(&path, cpu_only) {
+            Ok(engine) => engine,
+            Err(error) => {
+                drop(wake_rx);
+                if let Ok(mut slot) = shared.lock() {
+                    *slot = None;
+                }
+                let _ = tx.blocking_send(Err((error, true)));
+                return;
+            }
+        };
+        while wake_rx.recv().is_ok() {
+            let Some((frame_id, capture_us, jpeg)) = shared.lock().ok().and_then(|mut s| s.take())
+            else {
+                continue;
+            };
+            let msg = match engine.infer(&jpeg) {
+                Ok(r) => Ok(Box::new(Event::Pose {
+                    frame_id,
+                    capture_us,
+                    width: r.width,
+                    height: r.height,
+                    keypoints: r.keypoints,
+                    quality: r.quality,
+                    infer_ms: r.infer_ms,
+                })),
+                Err(error) => Err((error, false)),
+            };
+            drop(jpeg);
+            if tx.blocking_send(msg).is_err() {
+                return;
+            }
+        }
+    });
+    (latest, wake_tx)
+}
+
+async fn process_pose(
+    output: PoseMsg,
+    state: &mut StreamState,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), ()> {
+    match output {
+        Ok(event) => {
+            state.pose_frames += 1;
+            events.send(*event).await.map_err(|_| ())?;
+        }
+        Err((error, fatal)) => {
+            state.pose_error = Some(error);
+            if fatal {
+                state.pose_worker = None;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn process_input(
@@ -267,7 +378,19 @@ async fn process_input(
                 send_triggers(events, triggers).await?;
             }
         }
-        Input::CameraFrame { .. } => state.camera_inputs += 1,
+        Input::CameraFrame { capture_us, jpeg } => {
+            state.camera_inputs += 1;
+            if let Some((latest, wake_tx)) = &state.pose_worker {
+                if let Ok(mut slot) = latest.lock() {
+                    let replaced = slot.replace((state.camera_inputs, capture_us, jpeg)).is_some();
+                    if matches!(wake_tx.try_send(()), Err(TrySendError::Disconnected(()))) {
+                        *slot = None;
+                    } else {
+                        state.camera_dropped += u64::from(replaced);
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -345,6 +468,9 @@ mod tests {
             Some(Event::DeviceStatus {
                 serial_inputs: 2,
                 camera_inputs: 0,
+                pose_frames: 0,
+                camera_dropped: 0,
+                pose_error: Some("未設定姿態模型".into()),
             })
         );
     }
@@ -363,6 +489,9 @@ mod tests {
             Some(Event::DeviceStatus {
                 serial_inputs: 1,
                 camera_inputs: 0,
+                pose_frames: 0,
+                camera_dropped: 0,
+                pose_error: Some("未設定姿態模型".into()),
             })
         );
         handle.events.recv().await.unwrap(); // Ping also emits CalibrationStatus.
@@ -434,6 +563,9 @@ mod tests {
             Some(Event::DeviceStatus {
                 serial_inputs: 2,
                 camera_inputs: 1,
+                pose_frames: 0,
+                camera_dropped: 0,
+                pose_error: Some("未設定姿態模型".into()),
             })
         );
     }
@@ -447,6 +579,9 @@ mod tests {
             Some(Event::DeviceStatus {
                 serial_inputs: 0,
                 camera_inputs: 0,
+                pose_frames: 0,
+                camera_dropped: 0,
+                pose_error: Some("未設定姿態模型".into()),
             })
         );
     }
@@ -454,10 +589,13 @@ mod tests {
     #[test]
     fn command_and_event_json_match_the_contract() {
         let command_json = r#"{"type":"Ping"}"#;
-        let event_json = r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0}"#;
+        let event_json = r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}"#;
         let status = Event::DeviceStatus {
             serial_inputs: 0,
             camera_inputs: 0,
+            pose_frames: 0,
+            camera_dropped: 0,
+            pose_error: None,
         };
         assert_eq!(serde_json::to_string(&Command::Ping).unwrap(), command_json);
         assert_eq!(
@@ -747,6 +885,128 @@ mod tests {
             r#"{"type":"Link","state":"Disconnected"}"#,
             r#"{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}"#,
             r#"{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json));
+        }
+    }
+
+    fn repo_file(rel: &str) -> PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name(rel)
+    }
+
+    async fn pose_core(model: &str) -> Handle {
+        let mut handle = spawn(Config {
+            database_url: "sqlite::memory:".into(),
+            pose_model: Some(repo_file("models").join(model)),
+            pose_cpu_only: true,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(handle.events.recv().await, Some(Event::CalibrationStatus { .. })));
+        handle
+    }
+
+    async fn ping_status(handle: &mut Handle) -> Event {
+        handle.commands.send(Command::Ping).await.unwrap();
+        let status = handle.events.recv().await.unwrap();
+        let _ = handle.events.recv().await.unwrap();
+        let _ = handle.events.recv().await.unwrap();
+        status
+    }
+
+    #[tokio::test]
+    async fn pose_thread_streams_sequential_frames_and_drops_stale_ones_without_blocking_serial() {
+        let mut handle = pose_core("yolo11n-pose.onnx").await;
+        let dir = repo_file("tools").join("testdata/pose");
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        for (idx, (name, expected_q, has_kps)) in [
+            ("full_body.jpg", PoseQuality::Valid, true),
+            ("occluded.jpg", PoseQuality::LowConfidence, true),
+            ("empty.jpg", PoseQuality::NoPerson, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = idx as u64 + 1;
+            let frame = Input::CameraFrame { capture_us: id * 1000, jpeg: read(name) };
+            handle.inputs.send(frame).await.unwrap();
+            match handle.events.recv().await {
+                Some(Event::Pose { frame_id, capture_us, keypoints, quality, .. }) => {
+                    assert_eq!((frame_id, capture_us, quality), (id, id * 1000, expected_q));
+                    assert_eq!(keypoints.is_some(), has_kps);
+                }
+                other => panic!("expected Event::Pose, got {other:?}"),
+            }
+        }
+
+        let full_jpeg = read("full_body.jpg");
+        let last_id = 18u64;
+        for id in 4..=last_id {
+            let frame = Input::CameraFrame { capture_us: 10_000 + id, jpeg: full_jpeg.clone() };
+            handle.inputs.send(frame).await.unwrap();
+        }
+        let serial = Input::Serial { recv_us: 20_000, bytes: encode(&FRAME).to_vec() };
+        handle.inputs.send(serial).await.unwrap();
+
+        let (mut saw_sensor, mut saw_last_pose) = (false, false);
+        while !saw_last_pose {
+            match handle.events.recv().await.unwrap() {
+                Event::Sensor { frame, .. } if frame == FRAME => saw_sensor = true,
+                Event::Pose { frame_id, .. } if frame_id == last_id => saw_last_pose = true,
+                Event::Pose { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_sensor);
+
+        match ping_status(&mut handle).await {
+            Event::DeviceStatus {
+                serial_inputs: 1,
+                camera_inputs,
+                pose_frames,
+                camera_dropped,
+                pose_error: None,
+            } => {
+                assert_eq!(camera_inputs, last_id);
+                assert!(camera_dropped > 0 && pose_frames + camera_dropped == camera_inputs);
+            }
+            other => panic!("unexpected DeviceStatus: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_pose_model_reports_error_without_blocking_sensor_stream() {
+        let mut handle = pose_core("missing-model.onnx").await;
+        let mut has_error = false;
+        for _ in 0..100 {
+            if matches!(
+                ping_status(&mut handle).await,
+                Event::DeviceStatus { pose_error: Some(ref e), .. } if !e.is_empty()
+            ) {
+                has_error = true;
+                break;
+            }
+            time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(has_error);
+
+        handle.inputs.send(Input::CameraFrame { capture_us: 100, jpeg: vec![1, 2] }).await.unwrap();
+        let serial = Input::Serial { recv_us: 200, bytes: encode(&FRAME).to_vec() };
+        handle.inputs.send(serial).await.unwrap();
+        assert!(matches!(handle.events.recv().await, Some(Event::Sensor { frame, .. }) if frame == FRAME));
+    }
+
+    #[test]
+    fn pose_and_device_status_json_match_the_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}"#,
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型"}"#,
+            r#"{"type":"Pose","frame_id":1,"capture_us":33000,"width":640,"height":480,"keypoints":[[320.0,100.0,0.9375],[328.0,92.0,0.875],[312.0,92.0,0.875],[340.0,96.0,0.75],[300.0,96.0,0.75],[360.0,150.0,0.9375],[280.0,150.0,0.9375],[380.0,220.0,0.875],[260.0,220.0,0.875],[390.0,280.0,0.875],[250.0,280.0,0.875],[345.0,290.0,0.9375],[295.0,290.0,0.9375],[350.0,380.0,0.875],[290.0,380.0,0.875],[355.0,460.0,0.875],[285.0,460.0,0.875]],"quality":"Valid","infer_ms":28}"#,
+            r#"{"type":"Pose","frame_id":2,"capture_us":66000,"width":640,"height":480,"keypoints":null,"quality":"NoPerson","infer_ms":25}"#,
         ] {
             let event: Event = serde_json::from_str(json).unwrap();
             assert_eq!(serde_json::to_string(&event).unwrap(), json);

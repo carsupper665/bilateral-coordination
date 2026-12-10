@@ -10,7 +10,16 @@
 
 ## 事件
 
-- **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數及相機幀數。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0}`。
+- **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數、相機幀數、姿態推論完成數、被新幀覆蓋丟棄的相機幀數，以及姿態模型載入或推論失敗的最後一個錯誤。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}`；未載入模型時例如 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型"}`。
+- **Pose** 每完成一幀姿態推論送一次。`frame_id` 從 1 依收到相機幀順序編號；`keypoints` 為 COCO 17 點的原圖像素座標與信心 `[x, y, confidence]`，`quality` 為 `"Valid"`、`"LowConfidence"`（左右髖、膝、踝索引 11～16 任一點信心 < 0.5）或 `"NoPerson"`（未偵測到人，此時 `keypoints` 為 `null`）；`infer_ms` 為單幀推論耗時毫秒數。推論失敗時不送此事件，錯誤記於 DeviceStatus 的 `pose_error`。
+
+```json
+{"type":"Pose","frame_id":1,"capture_us":33000,"width":640,"height":480,"keypoints":[[320.0,100.0,0.9375],[328.0,92.0,0.875],[312.0,92.0,0.875],[340.0,96.0,0.75],[300.0,96.0,0.75],[360.0,150.0,0.9375],[280.0,150.0,0.9375],[380.0,220.0,0.875],[260.0,220.0,0.875],[390.0,280.0,0.875],[250.0,280.0,0.875],[345.0,290.0,0.9375],[295.0,290.0,0.9375],[350.0,380.0,0.875],[290.0,380.0,0.875],[355.0,460.0,0.875],[285.0,460.0,0.875]],"quality":"Valid","infer_ms":28}
+```
+
+```json
+{"type":"Pose","frame_id":2,"capture_us":66000,"width":640,"height":480,"keypoints":null,"quality":"NoPerson","infer_ms":25}
+```
 - **CalibrationStatus** 在啟動、Ping、歸零或校正完成時送出。新版本範例 `{"type":"CalibrationStatus","current":{"version":1,"created_at_ms":1700000000000,"offset":[10.0,20.0,30.0,40.0],"scale":[null,null,null,null],"weight_kg":[null,null,null,null],"step":"tare"},"error":null}`。初始無版本時為 `{"type":"CalibrationStatus","current":null,"error":null}`。失敗時保留當前版本，例如 `{"type":"CalibrationStatus","current":null,"error":"請先歸零"}`。
 
 - **Sensor** 每個解碼成功的封包送一次。包含原始封包、累計解碼統計與公斤值。四路順序同上。缺零點、缺係數或該路無效時，對應的 `kg` 為 `null`。

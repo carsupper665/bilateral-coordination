@@ -1,3 +1,4 @@
+mod camera;
 mod tcp_input;
 
 use main::{Command, Config, Handle};
@@ -32,6 +33,7 @@ fn main() {
             })?;
             app.manage(inputs.clone());
             app.manage(commands);
+            camera::start(debug, inputs.clone(), started_at);
 
             tauri::async_runtime::spawn(async move {
                 if !debug {
