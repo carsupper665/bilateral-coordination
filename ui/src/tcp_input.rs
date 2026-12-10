@@ -1,8 +1,10 @@
 use main::{Input, Source};
-use std::{io, net::SocketAddr, time::Instant};
+use std::{io, net::SocketAddr, sync::atomic::{AtomicBool, Ordering}, time::Instant};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 
 pub const ADDRESS: &str = "127.0.0.1:9000";
+static SERIAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+pub fn set_serial_active(active: bool) { SERIAL_ACTIVE.store(active, Ordering::Release); }
 
 pub async fn start(
     address: &str,
@@ -34,7 +36,8 @@ async fn receive(
                 continue;
             }
         };
-        if inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.is_err() {
+        let active = !SERIAL_ACTIVE.load(Ordering::Acquire);
+        if active && inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.is_err() {
             return Ok(());
         }
         loop {
@@ -46,6 +49,9 @@ async fn receive(
                     break;
                 }
             };
+            if SERIAL_ACTIVE.load(Ordering::Acquire) {
+                continue;
+            }
             let input = Input::Serial {
                 recv_us: started_at.elapsed().as_micros() as u64,
                 bytes: bytes[..len].to_vec(),
@@ -54,7 +60,9 @@ async fn receive(
                 return Ok(());
             }
         }
-        if inputs.send(Input::Link { connected: false, source: Source::Simulated }).await.is_err() {
+        if active && !SERIAL_ACTIVE.load(Ordering::Acquire)
+            && inputs.send(Input::Link { connected: false, source: Source::Simulated }).await.is_err()
+        {
             return Ok(());
         }
     }

@@ -94,6 +94,17 @@
             <div class="metric"><span>踏板連線</span><strong id="dev-link-state">未連線</strong></div>
             <div class="metric"><span>封包完整率</span><strong id="dev-packet-rate">—</strong></div>
           </div>
+          <div class="field-label">
+            <label for="dev-serial-select">踏板序列埠</label>
+            <div class="row serial-row">
+              <select id="dev-serial-select">
+                <option value="auto">自動偵測</option>
+                <option value="off">關閉</option>
+              </select>
+              <button type="button" id="dev-serial-refresh" class="action">重新整理</button>
+            </div>
+            <p id="dev-serial-status" class="small">—</p>
+          </div>
           <div class="pairs">
             <div class="box" id="dev-lamp-left">
               <span class="small">左腳試踩（不計分）</span>

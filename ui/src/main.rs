@@ -1,4 +1,5 @@
 mod camera;
+mod serial_input;
 mod tcp_input;
 
 use main::{Command, Config, Handle};
@@ -10,11 +11,25 @@ use tokio::sync::mpsc;
 async fn send_command(
     cmd: Command,
     commands: State<'_, mpsc::Sender<Command>>,
+    serial: State<'_, serial_input::SerialHandle>,
 ) -> Result<(), String> {
+    if matches!(cmd, Command::Ping) {
+        serial.emit_status();
+    }
     commands
         .send(cmd)
         .await
         .map_err(|_| "Core command channel closed".to_owned())
+}
+
+#[tauri::command]
+fn serial_list() -> Result<Vec<String>, String> {
+    serial_input::list_ports()
+}
+
+#[tauri::command]
+fn serial_set(mode: serial_input::ModeSpec, serial: State<'_, serial_input::SerialHandle>) -> Result<(), String> {
+    serial.set_mode(mode)
 }
 
 fn main() {
@@ -33,6 +48,8 @@ fn main() {
             })?;
             app.manage(inputs.clone());
             app.manage(commands);
+            let serial = serial_input::start(inputs.clone(), app.handle().clone(), started_at);
+            app.manage(serial);
             camera::start(debug, inputs.clone(), app.handle().clone(), started_at);
 
             tauri::async_runtime::spawn(async move {
@@ -57,7 +74,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![send_command])
+        .invoke_handler(tauri::generate_handler![send_command, serial_list, serial_set])
         .run(tauri::generate_context!())
         .expect("failed to run Tauri app");
 }

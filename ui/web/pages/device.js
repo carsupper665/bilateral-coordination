@@ -1,6 +1,7 @@
 import { drawPose, packetIntegrity, readPoseColors } from "../shared.js";
 
 const POSE_FRESH_MS = 1000;
+const SERIAL_STORAGE_KEY = "bilateral.serial_mode";
 const LINK_LABELS = {
   NeverConnected: "未連線",
   Connected: "已連線",
@@ -38,10 +39,74 @@ export function initDevice(app) {
   const goCalBtn = document.querySelector("#dev-go-cal");
   const startBtn = document.querySelector("#dev-start-game");
   const tareMsg = document.querySelector("#dev-tare-msg");
+  const serialSelect = document.querySelector("#dev-serial-select");
+  const serialRefresh = document.querySelector("#dev-serial-refresh");
+  const serialStatusEl = document.querySelector("#dev-serial-status");
 
   let colors = { left: "", right: "", other: "" };
   let tareBaseVersion = null;
   let awaitingStart = false;
+  let serialPorts = [];
+  let currentMode = { kind: "auto", name: null };
+
+  function readSavedSerialMode() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SERIAL_STORAGE_KEY) ?? "null");
+      if (raw?.kind === "off" || raw?.kind === "auto") return { kind: raw.kind, name: null };
+      if (raw?.kind === "port" && typeof raw.name === "string" && raw.name.trim()) return { kind: "port", name: raw.name.trim() };
+    } catch {}
+    return null;
+  }
+
+  function renderSerialOptions() {
+    const names = [...serialPorts];
+    if (currentMode.kind === "port" && currentMode.name && !names.includes(currentMode.name)) names.push(currentMode.name);
+    const items = [["auto", "自動偵測"], ["off", "關閉"], ...names.map((p) => [`port:${p}`, p])];
+    serialSelect.replaceChildren(...items.map(([val, label]) => new Option(label, val)));
+    serialSelect.value = currentMode.kind === "port" ? `port:${currentMode.name}` : currentMode.kind;
+  }
+
+  function setSerialMessage(text, isErr) {
+    serialStatusEl.textContent = text;
+    serialStatusEl.className = isErr ? "error" : "small";
+  }
+
+  function renderSerialStatus(s) {
+    currentMode = { kind: s.mode, name: s.mode === "port" ? s.port : null };
+    renderSerialOptions();
+    if (s.state === "off") setSerialMessage("已關閉", false);
+    else if (s.state === "searching") setSerialMessage(s.error ? `${s.error}，自動偵測中…` : "自動偵測中…", Boolean(s.error));
+    else if (s.state === "connected") setSerialMessage(s.port ? `已連上 ${s.port}` : "已連線", false);
+    else if (s.state === "retrying") setSerialMessage(`${s.error ?? `${s.port ?? "序列埠"} 開不了`}，1 秒後重試`, true);
+  }
+
+  async function callSerial(cmd, args) {
+    const invoke = window.__TAURI__?.core?.invoke;
+    if (!invoke) return undefined;
+    try { return await invoke(cmd, args); } catch (e) { setSerialMessage(String(e), true); return undefined; }
+  }
+
+  async function refreshSerialPorts() {
+    const list = await callSerial("serial_list");
+    if (Array.isArray(list)) { serialPorts = list; renderSerialOptions(); }
+  }
+
+  serialSelect.addEventListener("change", async () => {
+    const val = serialSelect.value;
+    const mode = val.startsWith("port:") ? { kind: "port", name: val.slice(5) } : { kind: val, name: null };
+    currentMode = mode;
+    try { localStorage.setItem(SERIAL_STORAGE_KEY, JSON.stringify(mode)); } catch {}
+    await callSerial("serial_set", { mode });
+  });
+  serialRefresh.addEventListener("click", refreshSerialPorts);
+  (async () => {
+    const listen = window.__TAURI__?.event?.listen;
+    if (!listen) return;
+    await listen("serial-status", ({ payload }) => { if (payload) renderSerialStatus(payload); });
+    const saved = readSavedSerialMode();
+    if (saved) { currentMode = saved; await callSerial("serial_set", { mode: saved }); }
+    await refreshSerialPorts();
+  })().catch((e) => setSerialMessage(String(e), true));
 
   function refreshPalette() {
     colors = readPoseColors(balanceLeft, balanceRight, startBtn);
