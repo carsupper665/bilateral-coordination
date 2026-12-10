@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use main::Input;
 use nokhwa::{
     pixel_format::RgbFormat,
@@ -10,15 +11,19 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
+use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
+const PREVIEW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-pub fn start(debug: bool, inputs: mpsc::Sender<Input>, started_at: Instant) {
+pub fn start(debug: bool, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
     if debug {
         if let Some(path) = std::env::var_os("CAMERA_FILE").filter(|v| !v.is_empty()) {
-            std::thread::spawn(move || stream_file(PathBuf::from(path), inputs, started_at));
+            std::thread::spawn(move || {
+                stream_file_inner(PathBuf::from(path), inputs, Some(app), started_at)
+            });
             return;
         }
     }
@@ -26,7 +31,33 @@ pub fn start(debug: bool, inputs: mpsc::Sender<Input>, started_at: Instant) {
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    std::thread::spawn(move || stream_camera(index, inputs, started_at));
+    std::thread::spawn(move || stream_camera(index, inputs, app, started_at));
+}
+
+fn allow_preview(next_at: &mut Option<Instant>, now: Instant) -> bool {
+    if let Some(target) = *next_at {
+        if now < target {
+            return false;
+        }
+        let next = target + PREVIEW_INTERVAL;
+        *next_at = Some(if now >= next {
+            now + PREVIEW_INTERVAL
+        } else {
+            next
+        });
+    } else {
+        *next_at = Some(now + PREVIEW_INTERVAL);
+    }
+    true
+}
+
+fn emit_preview(app: &AppHandle, next_at: &mut Option<Instant>, now: Instant, jpeg: &[u8]) {
+    if allow_preview(next_at, now) {
+        let encoded = STANDARD.encode(jpeg);
+        if let Err(error) = app.emit("camera-preview", encoded) {
+            eprintln!("Failed to emit camera-preview: {error}");
+        }
+    }
 }
 
 fn split_mjpeg(mut bytes: &[u8]) -> Vec<Vec<u8>> {
@@ -43,7 +74,17 @@ fn split_mjpeg(mut bytes: &[u8]) -> Vec<Vec<u8>> {
     frames
 }
 
+#[cfg(test)]
 fn stream_file(path: PathBuf, inputs: mpsc::Sender<Input>, started_at: Instant) {
+    stream_file_inner(path, inputs, None, started_at);
+}
+
+fn stream_file_inner(
+    path: PathBuf,
+    inputs: mpsc::Sender<Input>,
+    app: Option<AppHandle>,
+    started_at: Instant,
+) {
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -58,11 +99,15 @@ fn stream_file(path: PathBuf, inputs: mpsc::Sender<Input>, started_at: Instant) 
         return;
     }
     let mut next_tick = Instant::now();
+    let mut next_preview = None;
     loop {
         for frame in &frames {
             let now = Instant::now();
             if next_tick > now {
                 std::thread::sleep(next_tick - now);
+            }
+            if let Some(app) = &app {
+                emit_preview(app, &mut next_preview, Instant::now(), frame);
             }
             let capture_us = started_at.elapsed().as_micros() as u64;
             if inputs
@@ -83,9 +128,10 @@ fn stream_file(path: PathBuf, inputs: mpsc::Sender<Input>, started_at: Instant) 
     }
 }
 
-fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, started_at: Instant) {
+fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
     let target = CameraFormat::new(Resolution::new(640, 480), FrameFormat::MJPEG, 30);
     let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(target));
+    let mut next_preview = None;
     loop {
         if inputs.is_closed() {
             return;
@@ -121,6 +167,7 @@ fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, started_at: Instant) {
             }
             let capture_us = started_at.elapsed().as_micros() as u64;
             let jpeg = frame.buffer().to_vec();
+            emit_preview(&app, &mut next_preview, Instant::now(), &jpeg);
             if inputs
                 .blocking_send(Input::CameraFrame { capture_us, jpeg })
                 .is_err()
@@ -183,5 +230,21 @@ mod tests {
         assert!(count >= 2);
         drop(core);
         drop(worker);
+    }
+
+    #[test]
+    fn preview_throttle_allows_at_most_fifteen_frames_out_of_thirty_in_one_second() {
+        let start = Instant::now();
+        let mut next_at = None;
+        let allowed = (0..30)
+            .filter(|&i| allow_preview(&mut next_at, start + FRAME_INTERVAL * i))
+            .count();
+        assert!((1..=15).contains(&allowed), "allowed={allowed}");
+
+        let mut burst_next = None;
+        let burst_allowed = (0..60)
+            .filter(|&i| allow_preview(&mut burst_next, start + Duration::from_millis(16 * i)))
+            .count();
+        assert!(burst_allowed <= 15, "burst_allowed={burst_allowed}");
     }
 }

@@ -33,7 +33,7 @@ fn main() {
             })?;
             app.manage(inputs.clone());
             app.manage(commands);
-            camera::start(debug, inputs.clone(), started_at);
+            camera::start(debug, inputs.clone(), app.handle().clone(), started_at);
 
             tauri::async_runtime::spawn(async move {
                 if !debug {

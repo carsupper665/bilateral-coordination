@@ -1,5 +1,6 @@
 mod calibration;
 mod config;
+mod game;
 mod link;
 mod pose;
 pub mod sensor;
@@ -9,6 +10,10 @@ mod trigger;
 pub use calibration::{Calibration, Channel};
 use calibration::{Sampling, TIMEOUT};
 pub use config::Config;
+use game::{no_active_game_error, GameConfig, GameInput, GameOutput, GameSession, StartParams};
+pub use game::{
+    Difficulty, Format, GamePhase, PauseReason, SessionResult, SessionStatus, TrialResult,
+};
 use link::Link;
 pub use link::LinkState;
 use pose::PoseEngine;
@@ -18,11 +23,14 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{mpsc::{sync_channel, SyncSender, TrySendError}, Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 pub use trigger::Side;
 use trigger::Trigger;
+
+const POSE_READY_WINDOW: Duration = Duration::from_secs(1);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -39,6 +47,13 @@ pub enum Command {
     Ping,
     Tare,
     Calibrate { channel: Channel, weight_kg: f64 },
+    StartGame {
+        user_id: String, difficulty: Difficulty, format: Format,
+        trials: Option<u32>, duration_ms: Option<u32>, answer_ms: Option<u32>,
+    },
+    PauseGame,
+    ResumeGame,
+    EndGame,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -77,7 +92,21 @@ pub enum Event {
         frame: SensorFrame,
         stats: DecodeStats,
         kg: [Option<f64>; 4],
+        left_share: Option<f64>,
     },
+    GameState {
+        session_id: String, phase: GamePhase, trial_index: u32, trials: Option<u32>,
+        score: u32, streak: u32, remaining_ms: Option<u32>,
+        pause_reason: Option<PauseReason>, resumable: bool,
+    },
+    Prompt {
+        session_id: String, trial_index: u32, target: Side,
+        left_dist: u8, right_dist: u8, highlight: bool, answer_ms: u32,
+    },
+    Shot { session_id: String, trial_index: u32, side: Side, hit: bool },
+    TrialResult(TrialResult),
+    SessionResult(SessionResult),
+    GameError { error: String },
 }
 
 pub struct Handle {
@@ -105,14 +134,12 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
 
     event_tx.send(calibration.status(None)).await?;
     tokio::spawn(async move {
-        let mut state = StreamState {
-            pose_worker,
-            pose_error,
-            ..StreamState::default()
-        };
+        let mut state = StreamState::new(pose_worker, pose_error);
         loop {
             let deadline = calibration.active.as_ref().map(|(_, deadline)| *deadline);
             let stale_deadline = state.link.deadline();
+            let game_dl_ms = state.game.as_ref().and_then(|g| g.next_deadline_ms());
+            let game_deadline = game_dl_ms.map(|ms| state.origin + Duration::from_millis(ms));
             tokio::select! {
                 _ = async { time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
                     calibration.active = None;
@@ -121,12 +148,21 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                     }
                 }
                 _ = async { time::sleep_until(stale_deadline.unwrap()).await }, if stale_deadline.is_some() => {
-                    if let Some(next) = state.link.check_stale(Instant::now()) {
+                    let now = Instant::now();
+                    if let Some(next) = state.link.check_stale(now) {
+                        let released = state.trigger.release_all();
                         if event_tx.send(Event::Link { state: next }).await.is_err()
-                            || send_triggers(&event_tx, state.trigger.release_all()).await.is_err()
+                            || step_game(&mut state, &event_tx, now, GameInput::Link(next)).await.is_err()
+                            || apply_triggers(&mut state, &event_tx, now, released).await.is_err()
                         {
                             break;
                         }
+                    }
+                }
+                _ = async { time::sleep_until(game_deadline.unwrap()).await }, if game_deadline.is_some() => {
+                    let now_ms = state.mono_ms(Instant::now()).max(game_dl_ms.unwrap_or(0));
+                    if step_game_at(&mut state, &event_tx, now_ms, GameInput::Timeout).await.is_err() {
+                        break;
                     }
                 }
                 Some(output) = pose_rx.recv() => {
@@ -140,52 +176,17 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                     }
                 }
                 command = command_rx.recv() => {
-                    let load = match command {
-                        Some(Command::Ping) => None,
-                        Some(Command::Tare) => Some(None),
-                        Some(Command::Calibrate { channel, weight_kg }) => Some(Some((channel, weight_kg))),
-                        None => break,
-                    };
-                    if let Some(load) = load {
-                        let start = if calibration.active.is_some() {
-                            Err("校正進行中")
-                        } else {
-                            Sampling::new(load, calibration.current.as_ref())
-                        };
-                        match start {
-                            Ok(samples) => calibration.active = Some((samples, Instant::now() + TIMEOUT)),
-                            Err(error) => {
-                                if event_tx.send(calibration.status(Some(error.into()))).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    // The two channels are independent. Count queued inputs before replying.
-                    for _ in 0..input_rx.len() {
-                        if let Ok(input) = input_rx.try_recv() {
-                            if process_input(input, &mut state, &event_tx, &mut calibration).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    while let Ok(output) = pose_rx.try_recv() {
-                        if process_pose(output, &mut state, &event_tx).await.is_err() {
-                            return;
-                        }
-                    }
-                    let status = Event::DeviceStatus {
-                        serial_inputs: state.serial_inputs,
-                        camera_inputs: state.camera_inputs,
-                        pose_frames: state.pose_frames,
-                        camera_dropped: state.camera_dropped,
-                        pose_error: state.pose_error.clone(),
-                    };
-                    let link = Event::Link { state: state.link.state() };
-                    if event_tx.send(status).await.is_err()
-                        || event_tx.send(calibration.status(None)).await.is_err()
-                        || event_tx.send(link).await.is_err()
+                    let Some(command) = command else { break };
+                    if handle_command(
+                        command,
+                        &mut state,
+                        &mut calibration,
+                        &mut input_rx,
+                        &mut pose_rx,
+                        &event_tx,
+                    )
+                    .await
+                    .is_err()
                     {
                         break;
                     }
@@ -240,8 +241,8 @@ impl CalibrationState {
     }
 }
 
-#[derive(Default)]
 struct StreamState {
+    origin: Instant,
     decoder: Decoder,
     serial_inputs: u64,
     camera_inputs: u64,
@@ -249,8 +250,37 @@ struct StreamState {
     camera_dropped: u64,
     pose_error: Option<String>,
     pose_worker: Option<PoseChannel>,
+    last_valid_pose_at: Option<Instant>,
     link: Link,
     trigger: Trigger,
+    left_pressed: bool,
+    right_pressed: bool,
+    game: Option<GameSession>,
+}
+
+impl StreamState {
+    fn new(pose_worker: Option<PoseChannel>, pose_error: Option<String>) -> Self {
+        Self {
+            origin: Instant::now(),
+            decoder: Decoder::default(),
+            serial_inputs: 0,
+            camera_inputs: 0,
+            pose_frames: 0,
+            camera_dropped: 0,
+            pose_error,
+            pose_worker,
+            last_valid_pose_at: None,
+            link: Link::default(),
+            trigger: Trigger::default(),
+            left_pressed: false,
+            right_pressed: false,
+            game: None,
+        }
+    }
+
+    fn mono_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.origin).as_millis() as u64
+    }
 }
 
 type FrameJob = (u64, u64, Vec<u8>);
@@ -299,6 +329,146 @@ fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -
     (latest, wake_tx)
 }
 
+async fn handle_command(
+    command: Command,
+    state: &mut StreamState,
+    calibration: &mut CalibrationState,
+    input_rx: &mut mpsc::Receiver<Input>,
+    pose_rx: &mut mpsc::Receiver<PoseMsg>,
+    events: &mpsc::Sender<Event>,
+) -> Result<(), ()> {
+    match command {
+        Command::Tare | Command::Calibrate { .. } => {
+            let load = match command {
+                Command::Calibrate { channel, weight_kg } => Some((channel, weight_kg)),
+                _ => None,
+            };
+            let start = if calibration.active.is_some() {
+                Err("校正進行中")
+            } else {
+                Sampling::new(load, calibration.current.as_ref())
+            };
+            match start {
+                Ok(samples) => calibration.active = Some((samples, Instant::now() + TIMEOUT)),
+                Err(error) => events
+                    .send(calibration.status(Some(error.into())))
+                    .await
+                    .map_err(|_| ())?,
+            }
+        }
+        Command::Ping => {
+            for _ in 0..input_rx.len() {
+                if let Ok(input) = input_rx.try_recv() {
+                    process_input(input, state, events, calibration).await?;
+                }
+            }
+            while let Ok(output) = pose_rx.try_recv() {
+                process_pose(output, state, events).await?;
+            }
+            let status = Event::DeviceStatus {
+                serial_inputs: state.serial_inputs,
+                camera_inputs: state.camera_inputs,
+                pose_frames: state.pose_frames,
+                camera_dropped: state.camera_dropped,
+                pose_error: state.pose_error.clone(),
+            };
+            let link = Event::Link {
+                state: state.link.state(),
+            };
+            events.send(status).await.map_err(|_| ())?;
+            events.send(calibration.status(None)).await.map_err(|_| ())?;
+            events.send(link).await.map_err(|_| ())?;
+        }
+        Command::StartGame {
+            user_id,
+            difficulty,
+            format,
+            trials,
+            duration_ms,
+            answer_ms,
+        } => {
+            for _ in 0..input_rx.len() {
+                if let Ok(input) = input_rx.try_recv() {
+                    process_input(input, state, events, calibration).await?;
+                }
+            }
+            while let Ok(output) = pose_rx.try_recv() {
+                process_pose(output, state, events).await?;
+            }
+            let params = StartParams {
+                user_id,
+                difficulty,
+                format,
+                trials,
+                duration_ms,
+                answer_ms,
+            };
+            let config = match GameConfig::from_params(params) {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    events.send(Event::GameError { error }).await.map_err(|_| ())?;
+                    return Ok(());
+                }
+            };
+            let now = Instant::now();
+            let ready_cal = calibration.current.as_ref().is_some_and(|c| {
+                c.offset.iter().all(Option::is_some) && c.scale.iter().all(Option::is_some)
+            });
+            let ready_pose = state
+                .last_valid_pose_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= POSE_READY_WINDOW);
+            let precheck_err = if state.game.is_some() {
+                Some("遊戲進行中")
+            } else if state.link.state() != LinkState::Connected {
+                Some("踏板未連線")
+            } else if !ready_cal {
+                Some("尚未校正")
+            } else if state.pose_worker.is_none() {
+                Some("姿態辨識無法使用")
+            } else if !ready_pose {
+                Some("未偵測到人")
+            } else {
+                None
+            };
+            if let Some(err) = precheck_err {
+                events
+                    .send(Event::GameError { error: err.into() })
+                    .await
+                    .map_err(|_| ())?;
+                return Ok(());
+            }
+            let unix_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let now_ms = state.mono_ms(now);
+            let last_valid_pose_ms = state.last_valid_pose_at.map_or(now_ms, |t| state.mono_ms(t));
+            let (session, outs) = GameSession::start(
+                format!("S{unix_ms}"),
+                config,
+                (unix_ms as u64) ^ now_ms,
+                now_ms,
+                last_valid_pose_ms,
+                (state.left_pressed, state.right_pressed),
+            );
+            if !session.is_finished() {
+                state.game = Some(session);
+            }
+            send_game_outputs(events, outs).await?;
+        }
+        Command::PauseGame => {
+            step_or_no_game(state, events, GameInput::Pause).await?;
+        }
+        Command::ResumeGame => {
+            step_or_no_game(state, events, GameInput::Resume).await?;
+        }
+        Command::EndGame => {
+            step_or_no_game(state, events, GameInput::End).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn process_pose(
     output: PoseMsg,
     state: &mut StreamState,
@@ -307,7 +477,20 @@ async fn process_pose(
     match output {
         Ok(event) => {
             state.pose_frames += 1;
+            let now = Instant::now();
+            let quality = match &*event {
+                Event::Pose { quality, .. } => {
+                    if *quality == PoseQuality::Valid {
+                        state.last_valid_pose_at = Some(now);
+                    }
+                    Some(*quality)
+                }
+                _ => None,
+            };
             events.send(*event).await.map_err(|_| ())?;
+            if let Some(q) = quality {
+                step_game(state, events, now, GameInput::Pose(q)).await?;
+            }
         }
         Err((error, fatal)) => {
             state.pose_error = Some(error);
@@ -330,29 +513,34 @@ async fn process_input(
             if connected {
                 state.decoder.restart_stream();
             }
-            if let Some(next) = state.link.on_link(connected, Instant::now()) {
+            let now = Instant::now();
+            if let Some(next) = state.link.on_link(connected, now) {
                 events
                     .send(Event::Link { state: next })
                     .await
                     .map_err(|_| ())?;
+                step_game(state, events, now, GameInput::Link(next)).await?;
                 if !connected {
-                    send_triggers(events, state.trigger.release_all()).await?;
+                    let released = state.trigger.release_all();
+                    apply_triggers(state, events, now, released).await?;
                 }
             }
         }
         Input::Serial { bytes, .. } => {
             state.serial_inputs += 1;
             for frame in state.decoder.push(&bytes) {
+                let now = Instant::now();
                 // 四路都有效才算收到資料；一直收到壞包會照樣變成資料逾時。
                 let activity = frame
                     .all_valid()
-                    .then(|| state.link.on_frame(Instant::now()))
+                    .then(|| state.link.on_frame(now))
                     .flatten();
                 if let Some(next) = activity {
                     events
                         .send(Event::Link { state: next })
                         .await
                         .map_err(|_| ())?;
+                    step_game(state, events, now, GameInput::Link(next)).await?;
                 }
                 if let Some(status) = calibration.sample(&frame).await {
                     events.send(status).await.map_err(|_| ())?;
@@ -361,21 +549,26 @@ async fn process_input(
                     .current
                     .as_ref()
                     .map_or([None; 4], |v| v.kg(&frame));
-                let triggers = match kg {
+                let (left_share, triggers) = match kg {
                     [Some(fl), Some(fr), Some(rl), Some(rr)]
                         if [fl, fr, rl, rr].iter().all(|v| v.is_finite()) =>
                     {
-                        state.trigger.push(&frame, [fl, fr, rl, rr])
+                        let valid = [fl, fr, rl, rr];
+                        (
+                            trigger::shares(valid).map(|(left, _)| left),
+                            state.trigger.push(&frame, valid),
+                        )
                     }
-                    _ => Vec::new(),
+                    _ => (None, Vec::new()),
                 };
                 let event = Event::Sensor {
                     frame,
                     stats: state.decoder.stats().clone(),
                     kg,
+                    left_share,
                 };
                 events.send(event).await.map_err(|_| ())?;
-                send_triggers(events, triggers).await?;
+                apply_triggers(state, events, now, triggers).await?;
             }
         }
         Input::CameraFrame { capture_us, jpeg } => {
@@ -395,11 +588,17 @@ async fn process_input(
     Ok(())
 }
 
-async fn send_triggers(
+async fn apply_triggers(
+    state: &mut StreamState,
     events: &mpsc::Sender<Event>,
+    now: Instant,
     triggers: Vec<(Side, bool, u32)>,
 ) -> Result<(), ()> {
     for (side, pressed, t_ms) in triggers {
+        match side {
+            Side::Left => state.left_pressed = pressed,
+            Side::Right => state.right_pressed = pressed,
+        }
         events
             .send(Event::Trigger {
                 side,
@@ -408,6 +607,64 @@ async fn send_triggers(
             })
             .await
             .map_err(|_| ())?;
+        step_game(state, events, now, GameInput::Trigger { side, pressed }).await?;
+    }
+    Ok(())
+}
+
+async fn step_or_no_game(
+    state: &mut StreamState,
+    events: &mpsc::Sender<Event>,
+    input: GameInput,
+) -> Result<(), ()> {
+    if state.game.is_some() {
+        step_game(state, events, Instant::now(), input).await
+    } else {
+        send_game_outputs(events, vec![no_active_game_error()]).await
+    }
+}
+
+async fn step_game(
+    state: &mut StreamState,
+    events: &mpsc::Sender<Event>,
+    now: Instant,
+    input: GameInput,
+) -> Result<(), ()> {
+    let now_ms = state.mono_ms(now);
+    step_game_at(state, events, now_ms, input).await
+}
+
+async fn step_game_at(
+    state: &mut StreamState,
+    events: &mpsc::Sender<Event>,
+    now_ms: u64,
+    input: GameInput,
+) -> Result<(), ()> {
+    let Some(game) = &mut state.game else {
+        return Ok(());
+    };
+    let outs = game.step(now_ms, input);
+    if game.is_finished() {
+        state.game = None;
+    }
+    send_game_outputs(events, outs).await
+}
+
+async fn send_game_outputs(events: &mpsc::Sender<Event>, outs: Vec<GameOutput>) -> Result<(), ()> {
+    for out in outs {
+        let event = match out {
+            GameOutput::GameState { session_id, phase, trial_index, trials, score, streak, remaining_ms, pause_reason, resumable } => {
+                Event::GameState { session_id, phase, trial_index, trials, score, streak, remaining_ms, pause_reason, resumable }
+            }
+            GameOutput::Prompt { session_id, trial_index, target, left_dist, right_dist, highlight, answer_ms } => {
+                Event::Prompt { session_id, trial_index, target, left_dist, right_dist, highlight, answer_ms }
+            }
+            GameOutput::Shot { session_id, trial_index, side, hit } => Event::Shot { session_id, trial_index, side, hit },
+            GameOutput::TrialResult(r) => Event::TrialResult(r),
+            GameOutput::SessionResult(r) => Event::SessionResult(r),
+            GameOutput::GameError { error } => Event::GameError { error },
+        };
+        events.send(event).await.map_err(|_| ())?;
     }
     Ok(())
 }
@@ -512,6 +769,7 @@ mod tests {
                     ..DecodeStats::default()
                 },
                 kg: [None; 4],
+                left_share: None,
             })
         );
     }
@@ -525,15 +783,101 @@ mod tests {
                 ..DecodeStats::default()
             },
             kg: [None; 4],
+            left_share: None,
         };
         let expected = concat!(
             r#"{"type":"Sensor","frame":{"version":1,"seq":10,"t_ms":[1000,1001,1002,1003],"raw":[-8,7,-1,0],"valid_mask":5},"#,
             r#""stats":{"frames":1,"comm_errors":0,"missing_frames":0,"seq_resets":0,"discarded_bytes":0}}"#,
         );
         let prefix = expected.strip_suffix('}').unwrap();
-        let expected = format!(r#"{prefix},"kg":[null,null,null,null]}}"#);
+        let expected = format!(r#"{prefix},"kg":[null,null,null,null],"left_share":null}}"#);
         assert_eq!(serde_json::to_string(&event).unwrap(), expected);
         assert!(include_str!("../../docs/ui-api.md").contains(&expected));
+    }
+
+    #[tokio::test]
+    async fn sensor_left_share_covers_normal_zero_side_low_total_and_null_channel() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        collect(&mut handle, Command::Tare, [0; 4]).await;
+        for (idx, ch) in [Channel::FL, Channel::FR, Channel::RL, Channel::RR]
+            .into_iter()
+            .enumerate()
+        {
+            let mut raw = [0; 4];
+            raw[idx] = 10000;
+            let (_, partial_sensor) = collect(
+                &mut handle,
+                Command::Calibrate {
+                    channel: ch,
+                    weight_kg: 10.0,
+                },
+                raw,
+            )
+            .await;
+            if idx < 3 {
+                assert!(matches!(
+                    partial_sensor,
+                    Event::Sensor { left_share: None, .. }
+                ));
+            }
+        }
+
+        let cases = [
+            ([18000, 8000, 24000, 10000], 15u8, Some(0.7)),
+            ([0, 4000, 0, 6000], 15, Some(0.0)),
+            ([4000, 0, 6000, 0], 15, Some(1.0)),
+            ([1000, 1000, 1500, 1500], 15, Some(0.5)),
+            ([1000, 1000, 1500, 1400], 15, None),
+            ([18000, 8000, 24000, 10000], 7, None),
+        ];
+        for (i, (raw, valid_mask, expected_share)) in cases.into_iter().enumerate() {
+            let ms = 5000 + i as u32 * 20;
+            let frame = SensorFrame {
+                seq: 300 + i as u16,
+                t_ms: [ms, ms + 1, ms + 2, ms + 3],
+                raw,
+                valid_mask,
+                ..FRAME
+            };
+            handle
+                .inputs
+                .send(Input::Serial {
+                    recv_us: 0,
+                    bytes: encode(&frame).to_vec(),
+                })
+                .await
+                .unwrap();
+            loop {
+                match handle.events.recv().await.unwrap() {
+                    Event::Sensor { left_share, .. } => {
+                        assert_eq!(left_share, expected_share);
+                        break;
+                    }
+                    Event::Link { .. } | Event::Trigger { .. } => {}
+                    other => panic!("unexpected event: {other:?}"),
+                }
+            }
+        }
+
+        let calibrated_event = Event::Sensor {
+            frame: SensorFrame {
+                raw: [18000, 8000, 24000, 10000],
+                valid_mask: 15,
+                ..FRAME
+            },
+            stats: DecodeStats {
+                frames: 1,
+                ..DecodeStats::default()
+            },
+            kg: [Some(18.0), Some(8.0), Some(24.0), Some(10.0)],
+            left_share: Some(0.7),
+        };
+        let calibrated_json = r#"{"type":"Sensor","frame":{"version":1,"seq":10,"t_ms":[1000,1001,1002,1003],"raw":[18000,8000,24000,10000],"valid_mask":15},"stats":{"frames":1,"comm_errors":0,"missing_frames":0,"seq_resets":0,"discarded_bytes":0},"kg":[18.0,8.0,24.0,10.0],"left_share":0.7}"#;
+        assert_eq!(
+            serde_json::to_string(&calibrated_event).unwrap(),
+            calibrated_json
+        );
+        assert!(include_str!("../../docs/ui-api.md").contains(calibrated_json));
     }
 
     #[tokio::test]
@@ -1012,5 +1356,434 @@ mod tests {
             assert_eq!(serde_json::to_string(&event).unwrap(), json);
             assert!(docs.contains(json));
         }
+    }
+
+    #[test]
+    fn game_commands_and_events_json_match_the_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"StartGame","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":null}"#,
+            r#"{"type":"StartGame","user_id":"K01","difficulty":"Advanced","format":"Timed","trials":null,"duration_ms":30000,"answer_ms":4000}"#,
+            r#"{"type":"PauseGame"}"#,
+            r#"{"type":"ResumeGame"}"#,
+            r#"{"type":"EndGame"}"#,
+        ] {
+            let cmd: Command = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&cmd).unwrap(), json);
+            assert!(docs.contains(json), "missing command in ui-api.md: {json}");
+        }
+
+        for json in [
+            r#"{"type":"GameError","error":"踏板未連線"}"#,
+            r#"{"type":"GameState","session_id":"S1700000000000","phase":"Prompt","trial_index":1,"trials":10,"score":0,"streak":0,"remaining_ms":null,"pause_reason":null,"resumable":false}"#,
+            r#"{"type":"GameState","session_id":"S1700000000000","phase":"AnomalyPaused","trial_index":2,"trials":null,"score":1,"streak":1,"remaining_ms":24500,"pause_reason":"Disconnected","resumable":false}"#,
+            r#"{"type":"Prompt","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"highlight":true,"answer_ms":6000}"#,
+            r#"{"type":"Shot","session_id":"S1700000000000","trial_index":1,"side":"Left","hit":true}"#,
+            r#"{"type":"TrialResult","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"hit":true,"first_try":true,"wrong_shots":0,"first_side":"Left","prompt_at_ms":0,"first_at_ms":420,"reaction_ms":420}"#,
+            r#"{"type":"SessionResult","session_id":"S1700000000000","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000,"status":"Completed","abort_reason":null,"questions":10,"hits":8,"first_try":6,"misses":2,"left_hits":4,"right_hits":4,"best_streak":4,"rt_left_ms":430.5,"rt_left_n":3,"rt_right_ms":410.0,"rt_right_n":3,"badges":["SharpGuard","SideCaptain"]}"#,
+        ] {
+            let ev: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&ev).unwrap(), json);
+            assert!(docs.contains(json), "missing event in ui-api.md: {json}");
+        }
+    }
+
+    async fn calibrate_all_four(handle: &mut Handle) {
+        collect(handle, Command::Tare, [0; 4]).await;
+        for (idx, ch) in [Channel::FL, Channel::FR, Channel::RL, Channel::RR]
+            .into_iter()
+            .enumerate()
+        {
+            let mut raw = [0; 4];
+            raw[idx] = 10000;
+            collect(
+                handle,
+                Command::Calibrate {
+                    channel: ch,
+                    weight_kg: 10.0,
+                },
+                raw,
+            )
+            .await;
+        }
+    }
+
+    fn start_cmd(trials: Option<u32>, answer_ms: Option<u32>) -> Command {
+        Command::StartGame {
+            user_id: "K01".into(),
+            difficulty: Difficulty::Basic,
+            format: Format::Trials,
+            trials,
+            duration_ms: None,
+            answer_ms,
+        }
+    }
+
+    async fn recv_non_sensor(handle: &mut Handle) -> Event {
+        loop {
+            match handle.events.recv().await.unwrap() {
+                Event::Sensor { .. } | Event::Pose { .. } => {}
+                other => return other,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn start_game_checks_all_five_preconditions_and_pedal_hold_state() {
+        // 條件 2、3、4（無姿態模型的核心）
+        let (mut no_pose, _) = test_core("sqlite::memory:".into()).await;
+        // 沒有遊戲時送暫停 → 沒有進行中的遊戲
+        no_pose.commands.send(Command::PauseGame).await.unwrap();
+        assert_eq!(
+            no_pose.events.recv().await,
+            Some(Event::GameError { error: "沒有進行中的遊戲".into() })
+        );
+        // 參數錯誤優先於開局條件
+        no_pose.commands.send(start_cmd(Some(3), None)).await.unwrap();
+        assert!(matches!(no_pose.events.recv().await, Some(Event::GameError { .. })));
+
+        // 條件 2：踏板未連線
+        no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        assert_eq!(
+            no_pose.events.recv().await,
+            Some(Event::GameError { error: "踏板未連線".into() })
+        );
+
+        // 條件 3：已連線但尚未校正
+        no_pose.inputs.send(Input::Link { connected: true }).await.unwrap();
+        assert_eq!(no_pose.events.recv().await, Some(Event::Link { state: LinkState::Connected }));
+        no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        assert_eq!(
+            no_pose.events.recv().await,
+            Some(Event::GameError { error: "尚未校正".into() })
+        );
+
+        // 條件 4：已連線、已校正，但 pose_worker 為 None
+        calibrate_all_four(&mut no_pose).await;
+        let keepalive = encode(&SensorFrame { seq: 50, t_ms: [2000; 4], raw: [15000; 4], valid_mask: 15, ..FRAME });
+        no_pose.inputs.send(Input::Serial { recv_us: 0, bytes: keepalive.to_vec() }).await.unwrap();
+        no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        loop {
+            match recv_non_sensor(&mut no_pose).await {
+                Event::Link { .. } => {}
+                other => {
+                    assert_eq!(other, Event::GameError { error: "姿態辨識無法使用".into() });
+                    break;
+                }
+            }
+        }
+
+        // 條件 5 與條件 1（載入真實姿態模型的核心）
+        let mut handle = pose_core("yolo11n-pose.onnx").await;
+        calibrate_all_four(&mut handle).await;
+        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
+        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected });
+
+        // 條件 5：送 empty.jpg（NoPerson），最近 1 秒內沒有 Valid Pose → 未偵測到人
+        let dir = repo_file("tools").join("testdata/pose");
+        let empty_jpg = std::fs::read(dir.join("empty.jpg")).unwrap();
+        handle.inputs.send(Input::CameraFrame { capture_us: 1000, jpeg: empty_jpg }).await.unwrap();
+        loop {
+            match handle.events.recv().await.unwrap() {
+                Event::Pose { quality: PoseQuality::NoPerson, .. } => break,
+                _ => {}
+            }
+        }
+        handle.inputs.send(Input::Serial { recv_us: 0, bytes: keepalive.to_vec() }).await.unwrap();
+        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        loop {
+            match recv_non_sensor(&mut handle).await {
+                Event::Link { .. } => {}
+                other => {
+                    assert_eq!(other, Event::GameError { error: "未偵測到人".into() });
+                    break;
+                }
+            }
+        }
+
+        // 先把左腳踩住，再送 full_body.jpg 取得 Valid Pose 後開局：應停在 WaitCenter (trial_index=0)，且重複開局回「遊戲進行中」
+        let full_jpg = std::fs::read(dir.join("full_body.jpg")).unwrap();
+        handle.inputs.send(Input::CameraFrame { capture_us: 2000, jpeg: full_jpg }).await.unwrap();
+        loop {
+            if matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {
+                break;
+            }
+        }
+        let press_left: Vec<_> = (0..6u16)
+            .flat_map(|i| {
+                let ms = 3000 + u32::from(i) * 25;
+                encode(&SensorFrame {
+                    seq: 80 + i,
+                    t_ms: [ms, ms + 1, ms + 2, ms + 3],
+                    raw: [18000, 8000, 24000, 10000],
+                    valid_mask: 15,
+                    ..FRAME
+                })
+            })
+            .collect();
+        handle.inputs.send(Input::Serial { recv_us: 0, bytes: press_left }).await.unwrap();
+        loop {
+            if matches!(recv_non_sensor(&mut handle).await, Event::Trigger { side: Side::Left, pressed: true, .. }) {
+                break;
+            }
+        }
+
+        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState { phase: GamePhase::WaitCenter, trial_index: 0, .. }
+        ));
+
+        // 條件 1：遊戲進行中重複送 StartGame
+        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        assert_eq!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameError { error: "遊戲進行中".into() }
+        );
+    }
+
+    #[tokio::test]
+    async fn full_two_trial_game_with_real_pose_and_link_disconnect_anomaly() {
+        let mut handle = pose_core("yolo11n-pose.onnx").await;
+        calibrate_all_four(&mut handle).await;
+
+        let full_jpg = std::fs::read(repo_file("tools").join("testdata/pose/full_body.jpg")).unwrap();
+        let cam_inputs = handle.inputs.clone();
+        let cam_jpg = full_jpg.clone();
+        let cam_task = tokio::spawn(async move {
+            let mut id = 1u64;
+            loop {
+                if cam_inputs
+                    .send(Input::CameraFrame {
+                        capture_us: id * 150_000,
+                        jpeg: cam_jpg.clone(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                id += 1;
+                time::sleep(Duration::from_millis(150)).await;
+            }
+        });
+
+        // 等第一幀 Valid Pose 完成後再接上踏板並開局，避免等推論時踏板逾時變 Stale
+        loop {
+            if matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {
+                break;
+            }
+        }
+        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
+        loop {
+            if matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected }) {
+                break;
+            }
+        }
+
+        let mut seq = 200u16;
+        let mut board_ms = 5000u32;
+        let send_burst = |inputs: mpsc::Sender<Input>, seq: &mut u16, board_ms: &mut u32, raw: [i32; 4], n: usize| {
+            let bytes: Vec<_> = (0..n)
+                .flat_map(|_| {
+                    *seq = seq.wrapping_add(1);
+                    *board_ms = board_ms.wrapping_add(25);
+                    let ms = *board_ms;
+                    encode(&SensorFrame {
+                        seq: *seq,
+                        t_ms: [ms, ms + 1, ms + 2, ms + 3],
+                        raw,
+                        valid_mask: 15,
+                        ..FRAME
+                    })
+                })
+                .collect();
+            async move {
+                inputs.send(Input::Serial { recv_us: 0, bytes }).await.unwrap();
+            }
+        };
+        let raw_for = |side: Option<Side>| match side {
+            Some(Side::Left) => [18000, 8000, 24000, 10000],
+            Some(Side::Right) => [8000, 18000, 10000, 24000],
+            None => [15000, 15000, 15000, 15000],
+        };
+
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 2).await;
+        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+
+        // 第 1 題出題：GameState(Prompt, 1) -> Prompt(1)
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState { phase: GamePhase::Prompt, trial_index: 1, trials: Some(2), .. }
+        ));
+        let target1 = match recv_non_sensor(&mut handle).await {
+            Event::Prompt { trial_index: 1, target, answer_ms: 1000, .. } => target,
+            other => panic!("expected Prompt 1, got {other:?}"),
+        };
+
+        // 踩下目標側並放開：Trigger(true) -> Shot(hit: true) -> TrialResult(1) -> GameState(Feedback) -> Trigger(false)
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(Some(target1)), 6).await;
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::Trigger { side, pressed: true, .. } if side == target1
+        ));
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::Shot { trial_index: 1, side, hit: true, .. } if side == target1
+        ));
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::TrialResult(TrialResult { trial_index: 1, hit: true, first_try: true, .. })
+        ));
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState { phase: GamePhase::Feedback, trial_index: 1, score: 1, .. }
+        ));
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 6).await;
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::Trigger { side, pressed: false, .. } if side == target1
+        ));
+
+        // Feedback 1 秒期間定期送中立封包避免踏板逾時，直到第 2 題出題
+        let target2 = loop {
+            tokio::select! {
+                ev = recv_non_sensor(&mut handle) => match ev {
+                    Event::GameState { phase: GamePhase::Prompt, trial_index: 2, .. } => {}
+                    Event::Prompt { trial_index: 2, target, .. } => break target,
+                    other => panic!("unexpected event waiting for Prompt 2: {other:?}"),
+                },
+                _ = time::sleep(Duration::from_millis(120)) => {
+                    send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 2).await;
+                }
+            }
+        };
+
+        // 第 2 題中途斷線 → AnomalyPaused (Disconnected)，恢復並 ResumeGame 後重出第 2 題並完成整局
+        handle.inputs.send(Input::Link { connected: false }).await.unwrap();
+        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Disconnected });
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState {
+                phase: GamePhase::AnomalyPaused,
+                pause_reason: Some(PauseReason::Disconnected),
+                resumable: false,
+                ..
+            }
+        ));
+
+        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
+        assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected });
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState { phase: GamePhase::AnomalyPaused, resumable: true, .. }
+        ));
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 2).await;
+        handle.commands.send(Command::ResumeGame).await.unwrap();
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState { phase: GamePhase::Prompt, trial_index: 2, .. }
+        ));
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::Prompt { trial_index: 2, target, .. } if target == target2
+        ));
+
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(Some(target2)), 6).await;
+        assert!(matches!(recv_non_sensor(&mut handle).await, Event::Trigger { pressed: true, .. }));
+        assert!(matches!(recv_non_sensor(&mut handle).await, Event::Shot { trial_index: 2, hit: true, .. }));
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::TrialResult(TrialResult { trial_index: 2, hit: true, .. })
+        ));
+        assert!(matches!(
+            recv_non_sensor(&mut handle).await,
+            Event::GameState { phase: GamePhase::Feedback, score: 2, .. }
+        ));
+
+        // 最後一題 Feedback 1 秒後結束並送 SessionResult
+        let mut saw_finished = false;
+        loop {
+            tokio::select! {
+                ev = recv_non_sensor(&mut handle) => match ev {
+                    Event::GameState { phase: GamePhase::Finished, score: 2, .. } => saw_finished = true,
+                    Event::SessionResult(res) => {
+                        assert!(saw_finished);
+                        assert_eq!(res.status, SessionStatus::Completed);
+                        assert_eq!((res.questions, res.hits, res.first_try, res.misses), (2, 2, 2, 0));
+                        break;
+                    }
+                    Event::Trigger { .. } => {}
+                    other => panic!("unexpected event finishing game: {other:?}"),
+                },
+                _ = time::sleep(Duration::from_millis(120)) => {
+                    send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 2).await;
+                }
+            }
+        }
+        cam_task.abort();
+    }
+
+    fn spawn_valid_pose_stream(inputs: mpsc::Sender<Input>) -> tokio::task::JoinHandle<()> {
+        let full_jpg = std::fs::read(repo_file("tools").join("testdata/pose/full_body.jpg")).unwrap();
+        tokio::spawn(async move {
+            for id in 2u64.. {
+                let frame = Input::CameraFrame { capture_us: id * 150_000, jpeg: full_jpg.clone() };
+                if inputs.send(frame).await.is_err() {
+                    break;
+                }
+                time::sleep(Duration::from_millis(150)).await;
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn start_game_succeeds_after_non_fatal_pose_error_when_pose_worker_alive() {
+        let mut handle = pose_core("yolo11n-pose.onnx").await;
+        calibrate_all_four(&mut handle).await;
+        let bad = Input::CameraFrame { capture_us: 100, jpeg: vec![0xff, 0xd8, 0x00] };
+        handle.inputs.send(bad).await.unwrap();
+        let mut saw_pose_err = false;
+        for _ in 0..200 {
+            if matches!(ping_status(&mut handle).await, Event::DeviceStatus { pose_error: Some(_), .. }) {
+                saw_pose_err = true;
+                break;
+            }
+            time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(saw_pose_err);
+
+        let cam_task = spawn_valid_pose_stream(handle.inputs.clone());
+        while !matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {}
+        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
+        while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected }) {}
+        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
+        cam_task.abort();
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_mirrored_trigger_so_start_game_issues_prompt() {
+        let mut handle = pose_core("yolo11n-pose.onnx").await;
+        calibrate_all_four(&mut handle).await;
+        let cam_task = spawn_valid_pose_stream(handle.inputs.clone());
+        while !matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {}
+        handle.inputs.send(Input::Link { connected: true }).await.unwrap();
+        while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected }) {}
+
+        let press_left: Vec<_> = (0..6u16)
+            .flat_map(|i| encode(&SensorFrame { seq: 90 + i, t_ms: [3000 + u32::from(i) * 25; 4], raw: [18000, 8000, 24000, 10000], valid_mask: 15, ..FRAME }))
+            .collect();
+        handle.inputs.send(Input::Serial { recv_us: 0, bytes: press_left }).await.unwrap();
+        while !matches!(recv_non_sensor(&mut handle).await, Event::Trigger { side: Side::Left, pressed: true, .. }) {}
+
+        for (connected, expected) in [(false, LinkState::Disconnected), (true, LinkState::Connected)] {
+            handle.inputs.send(Input::Link { connected }).await.unwrap();
+            while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state } if state == expected) {}
+        }
+        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
+        assert!(matches!(recv_non_sensor(&mut handle).await, Event::Prompt { trial_index: 1, .. }));
+        cam_task.abort();
     }
 }

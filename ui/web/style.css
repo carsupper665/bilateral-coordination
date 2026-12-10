@@ -131,3 +131,18 @@ button:not(:disabled) { cursor: pointer; }
   }
 
 /* app 補充 */
+#lightball-guard-competition .status-pill { padding: 2px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); white-space: nowrap; }
+#lightball-guard-competition .status-pill.error { border-color: var(--rose); font-weight: 700; }
+#lightball-guard-competition .camera-feed { margin: 0; }
+#lightball-guard-competition .camera-stage { position: relative; }
+#lightball-guard-competition .camera-stage .camera-photo { border-radius: 0; }
+#lightball-guard-competition .pose-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#lightball-guard-competition .lamp-state { display: block; font-size: 20px; margin-top: 4px; }
+#lightball-guard-competition .side-label { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+#lightball-guard-competition .side-icon, #lightball-guard-competition .feedback-icon { width: 22px; height: 22px; vertical-align: middle; margin-left: 4px; }
+#lightball-guard-competition .lightball { width: 22px; height: 22px; position: absolute; bottom: 4px; left: calc(50% - 11px); pointer-events: none; animation: lgc-fly 280ms ease-out forwards; }
+@keyframes lgc-fly { from { transform: translateY(0); opacity: 1; } to { transform: translateY(-210px); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) {
+  #lightball-guard-competition .lightball { animation: none; }
+}
+#lightball-guard-competition .badge-icon { width: 32px; height: 32px; flex: 0 0 32px; }

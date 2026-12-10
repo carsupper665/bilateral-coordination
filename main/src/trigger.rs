@@ -62,20 +62,24 @@ pub(crate) struct Trigger {
     right: SideState,
 }
 
+pub(crate) fn shares(kg: [f64; 4]) -> Option<(f64, f64)> {
+    let [fl, fr, rl, rr] = kg;
+    let (left, right) = (fl + rl, fr + rr);
+    let total = left + right;
+    (total >= MIN_TOTAL_KG).then(|| (left / total, right / total))
+}
+
 impl Trigger {
     /// 只收可用資料：四路都有效、都已校正、都是有限值（由核心過濾）。
     pub(crate) fn push(&mut self, frame: &SensorFrame, kg: [f64; 4]) -> Vec<(Side, bool, u32)> {
-        let [fl, fr, rl, rr] = kg;
-        let (left, right) = (fl + rl, fr + rr);
-        let total = left + right;
-        if total < MIN_TOTAL_KG {
+        let Some((left, right)) = shares(kg) else {
             self.left.last_t_ms = frame.t_ms[0];
             self.right.last_t_ms = frame.t_ms[1];
             return self.release_all();
-        }
+        };
         let mut events: Vec<_> = [
-            self.left.update(Side::Left, left / total, frame.t_ms[0]),
-            self.right.update(Side::Right, right / total, frame.t_ms[1]),
+            self.left.update(Side::Left, left, frame.t_ms[0]),
+            self.right.update(Side::Right, right, frame.t_ms[1]),
         ]
         .into_iter()
         .flatten()

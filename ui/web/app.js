@@ -1,0 +1,169 @@
+import { initHome } from "./pages/home.js";
+import { initDevice } from "./pages/device.js";
+import { initCalibration } from "./pages/calibration.js";
+import { initGame } from "./pages/game.js";
+import { initResult } from "./pages/result.js";
+
+const LINK_LABELS = {
+  NeverConnected: "未連線",
+  Connected: "已連線",
+  Stale: "資料逾時",
+  Disconnected: "中斷",
+};
+const POSE_LABELS = {
+  Valid: "偵測到人",
+  NoPerson: "未偵測到",
+  LowConfidence: "低信心",
+};
+
+const state = {
+  page: "home",
+  config: { userId: "", difficulty: null, format: null, answerSec: 4 },
+  linkState: "NeverConnected",
+  deviceStatus: null,
+  lastPose: null,
+  lastPoseAtMs: 0,
+  calibrationStatus: null,
+  lastSensor: null,
+  pressed: { Left: false, Right: false },
+  trialResults: [],
+  lastSessionResult: null,
+};
+
+const coreListeners = [];
+const previewListeners = [];
+const pageListeners = [];
+
+const statusUser = document.querySelector("#status-user");
+const statusMode = document.querySelector("#status-mode");
+const statusLink = document.querySelector("#status-link");
+const statusCamera = document.querySelector("#status-camera");
+
+function renderStatusBar() {
+  const uid = state.config.userId.trim();
+  statusUser.hidden = !uid;
+  statusUser.textContent = uid ? `代號：${uid}` : "";
+
+  const { difficulty, format, answerSec } = state.config;
+  if (difficulty && format) {
+    const diff = difficulty === "Basic" ? "初階" : "進階";
+    const fmt = format === "Trials" ? "10 題" : "30 秒";
+    const secText = answerSec === null ? "—" : `${answerSec} 秒`;
+    statusMode.textContent =
+      difficulty === "Advanced" ? `模式：${diff}・${fmt}（${secText}）` : `模式：${diff}・${fmt}`;
+    statusMode.hidden = false;
+  } else {
+    statusMode.hidden = true;
+  }
+
+  statusLink.textContent = `踏板：${LINK_LABELS[state.linkState] ?? state.linkState}`;
+  statusLink.classList.toggle("error", state.linkState === "Disconnected" || state.linkState === "Stale");
+
+  const poseError = state.deviceStatus?.pose_error ?? null;
+  if (poseError) {
+    statusCamera.textContent = `攝影機：${poseError}`;
+    statusCamera.classList.add("error");
+  } else if (state.lastPose) {
+    statusCamera.textContent = `攝影機：${POSE_LABELS[state.lastPose.quality] ?? state.lastPose.quality}`;
+    statusCamera.classList.toggle("error", state.lastPose.quality === "LowConfidence");
+  } else {
+    statusCamera.textContent = "攝影機：等待畫面";
+    statusCamera.classList.remove("error");
+  }
+}
+
+function goTo(page) {
+  state.page = page;
+  for (const s of document.querySelectorAll(".screen[data-screen]")) {
+    s.hidden = s.dataset.screen !== page;
+  }
+  for (const btn of document.querySelectorAll("nav button[data-nav]")) {
+    if (btn.dataset.nav === page) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  }
+  for (const fn of pageListeners) fn(page);
+}
+
+async function sendCommand(cmd) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (!invoke) throw new Error("Tauri 介面尚未就緒");
+  return invoke("send_command", { cmd });
+}
+
+function handleCoreEvent(payload) {
+  if (!payload || typeof payload !== "object") return;
+  if (payload.type === "Link") {
+    state.linkState = payload.state;
+    if (payload.state !== "Connected") state.pressed = { Left: false, Right: false };
+  } else if (payload.type === "DeviceStatus") {
+    state.deviceStatus = payload;
+  } else if (payload.type === "Pose") {
+    state.lastPose = payload;
+    state.lastPoseAtMs = performance.now();
+  } else if (payload.type === "CalibrationStatus") {
+    state.calibrationStatus = payload;
+  } else if (payload.type === "Sensor") {
+    state.lastSensor = payload;
+  } else if (payload.type === "Trigger" && (payload.side === "Left" || payload.side === "Right")) {
+    state.pressed[payload.side] = Boolean(payload.pressed);
+  }
+  renderStatusBar();
+  for (const fn of coreListeners) fn(payload);
+}
+
+function buildStartCommand() {
+  const { userId, difficulty, format, answerSec } = state.config;
+  if (!userId.trim() || !difficulty || !format) {
+    throw new Error("請先回首頁填寫代號並選擇難度與局長");
+  }
+  if (difficulty === "Advanced" && answerSec === null) {
+    throw new Error("作答秒數設定有誤，請回首頁修正");
+  }
+  return {
+    type: "StartGame",
+    user_id: userId.trim(),
+    difficulty,
+    format,
+    trials: format === "Trials" ? 10 : null,
+    duration_ms: format === "Timed" ? 30000 : null,
+    answer_ms: difficulty === "Advanced" ? answerSec * 1000 : null,
+  };
+}
+
+const app = {
+  state,
+  goTo,
+  sendCommand,
+  buildStartCommand,
+  renderStatusBar,
+  onCoreEvent: (fn) => coreListeners.push(fn),
+  onCameraPreview: (fn) => previewListeners.push(fn),
+  onPageChange: (fn) => pageListeners.push(fn),
+};
+
+document.querySelector("#brand-home").addEventListener("click", () => goTo("home"));
+for (const btn of document.querySelectorAll("nav button[data-nav]")) {
+  btn.addEventListener("click", () => goTo(btn.dataset.nav));
+}
+
+initHome(app);
+initDevice(app);
+initCalibration(app);
+initGame(app);
+initResult(app);
+renderStatusBar();
+
+async function bootstrap() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (!listen) return;
+  await listen("core-event", ({ payload }) => handleCoreEvent(payload));
+  await listen("camera-preview", ({ payload }) => {
+    for (const fn of previewListeners) fn(payload);
+  });
+  await sendCommand({ type: "Ping" });
+}
+
+bootstrap().catch((error) => {
+  statusCamera.textContent = `核心連線失敗：${String(error)}`;
+  statusCamera.classList.add("error");
+});

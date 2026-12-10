@@ -2,48 +2,292 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>雙側協調</title>
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <button id="ping" disabled>Ping</button>
-  <pre id="status" aria-live="polite"></pre>
-  <h2>受力原始值</h2>
-  <pre id="raw">FL —    FR —    RL —    RR —</pre>
-  <h2>解碼統計</h2>
-  <pre id="stats"></pre>
-  <script>
-    const ping = document.querySelector("#ping");
-    const status = document.querySelector("#status");
-    const raw = document.querySelector("#raw");
-    const stats = document.querySelector("#stats");
-    const channels = ["FL", "FR", "RL", "RR"];
-    const { core, event } = window.__TAURI__;
+  <div id="lightball-guard-competition">
+    <header class="top">
+      <button type="button" class="brand" id="brand-home"><span>✦</span>雙側協調</button>
+      <nav aria-label="主要頁面">
+        <button type="button" data-nav="home" aria-current="page">首頁</button>
+        <button type="button" data-nav="device">設備檢查</button>
+        <button type="button" data-nav="calibration">校正</button>
+        <button type="button" data-nav="game">遊戲</button>
+      </nav>
+      <div class="account" aria-live="polite">
+        <span id="status-user" class="status-pill" hidden></span>
+        <span id="status-mode" class="status-pill" hidden></span>
+        <span id="status-link" class="status-pill">踏板：未連線</span>
+        <span id="status-camera" class="status-pill">攝影機：等待畫面</span>
+        <span id="status-source" class="status-pill">資料來源：模擬</span>
+      </div>
+    </header>
 
-    async function start() {
-      await event.listen("core-event", ({ payload }) => {
-        if (payload.type === "DeviceStatus") {
-          status.textContent = JSON.stringify(payload, null, 2);
-        } else if (payload.type === "Sensor") {
-          raw.textContent = channels.map((channel, index) =>
-            channel + " " + payload.frame.raw[index]
-          ).join("    ");
-          stats.textContent = JSON.stringify(payload.stats, null, 2);
-        }
-      });
+    <section class="screen" data-screen="home">
+      <div class="stack">
+        <div>
+          <h1>開始練習</h1>
+          <p class="small">請設定匿名代號與「光球守護」練習參數，完成後進入設備檢查。</p>
+        </div>
+        <label class="field-label" for="home-user-id">
+          匿名使用者代號（請勿輸入真實姓名）
+          <input id="home-user-id" type="text" autocomplete="off" placeholder="例如：K01">
+        </label>
+        <div class="stack">
+          <h3>選擇難度</h3>
+          <div class="pairs">
+            <button type="button" class="action tile" data-difficulty="Basic" aria-pressed="false">
+              初階<span>最近的殭屍有亮色外框，距離差明顯</span>
+            </button>
+            <button type="button" class="action tile" data-difficulty="Advanced" aria-pressed="false">
+              進階<span>自己比較兩隻殭屍的距離</span>
+            </button>
+          </div>
+        </div>
+        <div class="stack">
+          <h3>選擇局長</h3>
+          <div class="pairs">
+            <button type="button" class="action tile" data-format="Trials" aria-pressed="false">
+              10 題<span>左右目標各半，完成 10 題練習</span>
+            </button>
+            <button type="button" class="action tile" data-format="Timed" aria-pressed="false">
+              30 秒<span>限時 30 秒持續出題，累計命中題數</span>
+            </button>
+          </div>
+        </div>
+        <label class="field-label" id="home-answer-wrap" for="home-answer-sec" hidden>
+          進階作答秒數（1～15 秒，預設 4 秒）
+          <input id="home-answer-sec" type="number" min="1" max="15" step="1" value="4">
+        </label>
+        <p id="home-error" class="error" hidden></p>
+        <div class="row">
+          <button type="button" id="home-next" class="action primary" disabled>下一步：設備檢查</button>
+        </div>
+      </div>
+    </section>
 
-      ping.addEventListener("click", async () => {
-        try {
-          await core.invoke("send_command", { cmd: { type: "Ping" } });
-        } catch (error) {
-          status.textContent = String(error);
-        }
-      });
-      ping.disabled = false;
-    }
+    <section class="screen" data-screen="device" hidden>
+      <div class="split">
+        <div class="stack">
+          <h2>設備檢查與試踩</h2>
+          <div class="pairs">
+            <div class="metric"><span>FL（左前）</span><strong id="dev-kg-fl">—</strong></div>
+            <div class="metric"><span>FR（右前）</span><strong id="dev-kg-fr">—</strong></div>
+            <div class="metric"><span>RL（左後）</span><strong id="dev-kg-rl">—</strong></div>
+            <div class="metric"><span>RR（右後）</span><strong id="dev-kg-rr">—</strong></div>
+          </div>
+          <div class="box stack">
+            <div class="row spread">
+              <span>左右承重比例</span>
+              <strong id="dev-balance-text">—</strong>
+            </div>
+            <div class="balance-bar" aria-label="左右承重比例條">
+              <span id="dev-balance-left" style="width:0%"></span>
+              <span id="dev-balance-right" style="width:0%"></span>
+            </div>
+          </div>
+          <div class="pairs">
+            <div class="metric"><span>踏板連線</span><strong id="dev-link-state">未連線</strong></div>
+            <div class="metric"><span>封包完整率</span><strong id="dev-packet-rate">—</strong></div>
+          </div>
+          <div class="pairs">
+            <div class="box" id="dev-lamp-left">
+              <span class="small">左腳試踩（不計分）</span>
+              <strong id="dev-lamp-left-state" class="lamp-state">放開</strong>
+            </div>
+            <div class="box" id="dev-lamp-right">
+              <span class="small">右腳試踩（不計分）</span>
+              <strong id="dev-lamp-right-state" class="lamp-state">放開</strong>
+            </div>
+          </div>
+          <div class="row">
+            <button type="button" id="dev-tare-btn" class="action">歸零</button>
+            <button type="button" id="dev-go-cal" class="action">進入校正</button>
+            <button type="button" id="dev-start-game" class="action primary" disabled>開始遊戲</button>
+          </div>
+          <p id="dev-tare-msg" class="small"></p>
+        </div>
 
-    start().catch((error) => {
-      status.textContent = String(error);
-    });
-  </script>
+        <figure class="camera-feed">
+          <figcaption id="dev-cam-caption">攝影機狀態：等待畫面</figcaption>
+          <div id="dev-cam-idle" class="idle">尚未收到攝影機預覽畫面</div>
+          <div id="dev-cam-stage" class="camera-stage" hidden>
+            <img id="dev-cam-photo" class="camera-photo" alt="攝影機即時預覽">
+            <canvas id="dev-pose-canvas" class="pose-overlay"></canvas>
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <section class="screen" data-screen="calibration" hidden>
+      <div class="stack">
+        <div class="row spread">
+          <h2>荷重元校正</h2>
+          <button type="button" class="action" id="cal-back-device">返回設備檢查</button>
+        </div>
+        <div class="box stack">
+          <h3>操作步驟</h3>
+          <p class="small">1. 請先確認踏板上完全空載，按下「空載歸零」取得四路零點。</p>
+          <p class="small">2. 輸入已知砝碼重量（公斤），將砝碼平穩放在單一荷重元正上方，按下該通道校正按鈕，待收樣完成後再移動砝碼。</p>
+        </div>
+        <div class="split">
+          <label class="field-label" for="cal-weight">
+            砝碼重量（公斤）
+            <input id="cal-weight" type="number" min="0.1" step="0.1" value="5.0">
+          </label>
+          <div class="stack">
+            <span class="small">空載零點</span>
+            <div class="row">
+              <button type="button" id="cal-tare-btn" class="action">空載歸零</button>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <button type="button" class="action" data-cal-ch="FL">校正 FL</button><span id="cal-state-FL" class="small">未校正</span>
+          <button type="button" class="action" data-cal-ch="FR">校正 FR</button><span id="cal-state-FR" class="small">未校正</span>
+          <button type="button" class="action" data-cal-ch="RL">校正 RL</button><span id="cal-state-RL" class="small">未校正</span>
+          <button type="button" class="action" data-cal-ch="RR">校正 RR</button><span id="cal-state-RR" class="small">未校正</span>
+        </div>
+        <div class="stack">
+          <div class="meter" aria-label="收樣進度"><span id="cal-meter-bar" style="width:0%"></span></div>
+          <p id="cal-msg" class="small">請選擇歸零或單路校正。</p>
+        </div>
+        <div class="box stack">
+          <p id="cal-meta" class="small">目前尚無校正版本。</p>
+          <table class="pose-table">
+            <thead>
+              <tr>
+                <th>通道</th>
+                <th>狀態</th>
+                <th>零點</th>
+                <th>係數</th>
+                <th>砝碼</th>
+              </tr>
+            </thead>
+            <tbody id="cal-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+    <section class="screen" data-screen="game" hidden>
+      <div class="stack">
+        <div class="row spread">
+          <h2>光球守護</h2>
+          <div class="row">
+            <button type="button" id="game-pause-btn" class="action" disabled>暫停</button>
+            <button type="button" id="game-resume-btn" class="action" disabled>繼續</button>
+            <button type="button" id="game-end-btn" class="action" disabled>結束</button>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="row spread">
+            <span id="game-progress" class="clock">第 0／10 題</span>
+            <span id="game-score" class="combo">得分 0</span>
+          </div>
+          <div class="meter" aria-label="本題作答倒數"><span id="game-answer-bar" style="width:100%"></span></div>
+        </div>
+
+        <div class="garden stack">
+          <p class="sky">把最近的殭屍送回入口</p>
+          <div class="sides">
+            <span class="side-label"><img src="assets/foot-left.svg" class="side-icon" alt="">左腳</span>
+            <span class="side-label"><img src="assets/foot-right.svg" class="side-icon" alt="">右腳</span>
+          </div>
+          <div class="lanes">
+            <div id="game-lane-left" class="lane" aria-label="左側小徑"></div>
+            <div id="game-lane-right" class="lane" aria-label="右側小徑"></div>
+          </div>
+          <p id="game-line-text" class="line-text">防線</p>
+        </div>
+
+        <div id="game-feedback" class="feedback" aria-live="polite">
+          <span id="game-mascot" class="mascot">✦</span>
+          <span id="game-feedback-body">等待開始…</span>
+        </div>
+      </div>
+
+      <dialog id="game-end-dialog">
+        <div class="stack">
+          <h3>結束本局練習？</h3>
+          <p class="small">提前結束會保留目前已完成的題目並進入結果頁。</p>
+          <div class="row spread">
+            <button type="button" id="game-end-cancel" class="action">取消</button>
+            <button type="button" id="game-end-confirm" class="action primary">確定結束</button>
+          </div>
+        </div>
+      </dialog>
+
+      <dialog id="game-anomaly-dialog">
+        <div class="stack">
+          <h3>練習已自動暫停</h3>
+          <p id="game-anomaly-reason" class="error">異常原因：設備異常</p>
+          <p>請找陪同者協助確認踏板連線與鏡頭位置。</p>
+          <div class="row">
+            <button type="button" id="game-anomaly-resume" class="action primary" hidden>確認續玩</button>
+          </div>
+        </div>
+      </dialog>
+    </section>
+
+    <section class="screen" data-screen="result" hidden>
+      <div class="stack">
+        <h2>本局結果</h2>
+
+        <div class="box stack">
+          <strong id="res-status-text">場次狀態：—</strong>
+          <p id="res-settings-text" class="small">遊戲設定：—</p>
+        </div>
+
+        <div class="metric-grid">
+          <div class="metric sun"><span>本局得分（命中）</span><strong id="res-hits">0</strong></div>
+          <div class="metric"><span>首次選對</span><strong id="res-first-try">0</strong></div>
+          <div class="metric"><span>漏擊題數</span><strong id="res-misses">0</strong></div>
+          <div class="metric"><span>左側命中</span><strong id="res-left-hits">0</strong></div>
+          <div class="metric"><span>右側命中</span><strong id="res-right-hits">0</strong></div>
+          <div class="metric"><span>最長連對</span><strong id="res-best-streak">0</strong></div>
+          <div class="metric"><span>左側平均反應</span><strong id="res-rt-left">—</strong></div>
+          <div class="metric"><span>右側平均反應</span><strong id="res-rt-right">—</strong></div>
+        </div>
+
+        <div class="stack">
+          <div class="row spread">
+            <h3>本局徽章</h3>
+            <span id="res-badge-hint" class="small"></span>
+          </div>
+          <div class="pairs" id="res-badges"></div>
+        </div>
+
+        <div class="box stack">
+          <h3>逐題明細</h3>
+          <table class="pose-table">
+            <thead>
+              <tr>
+                <th>題號</th>
+                <th>目標側</th>
+                <th>左右距離</th>
+                <th>第一次踩</th>
+                <th>首次選對</th>
+                <th>命中</th>
+                <th>錯誤次數</th>
+                <th>反應時間</th>
+              </tr>
+            </thead>
+            <tbody id="res-trials-body"></tbody>
+          </table>
+        </div>
+
+        <p id="res-error" class="error" hidden></p>
+        <div class="row">
+          <button type="button" id="res-play-again" class="action primary">再玩一局</button>
+          <button type="button" id="res-go-home" class="action">回首頁</button>
+          <button type="button" id="res-go-history" class="action" disabled>看歷史</button>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>
