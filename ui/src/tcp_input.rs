@@ -36,7 +36,7 @@ async fn receive(
                 continue;
             }
         };
-        let active = !SERIAL_ACTIVE.load(Ordering::Acquire);
+        let mut active = !SERIAL_ACTIVE.load(Ordering::Acquire);
         if active && inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.is_err() {
             return Ok(());
         }
@@ -50,7 +50,12 @@ async fn receive(
                 }
             };
             if SERIAL_ACTIVE.load(Ordering::Acquire) {
+                active = false;
                 continue;
+            }
+            if !active {
+                if inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.is_err() { return Ok(()); }
+                active = true;
             }
             let input = Input::Serial {
                 recv_us: started_at.elapsed().as_micros() as u64,

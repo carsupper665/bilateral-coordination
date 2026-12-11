@@ -1,5 +1,10 @@
 // 多個頁面共用：關節點繪製與封包完整率。
 const CONF_THRESHOLD = 0.5;
+const SKELETON = [
+  [0, 1], [0, 2], [1, 3], [2, 4], [5, 6],
+  [5, 7], [7, 9], [6, 8], [8, 10], [5, 11], [6, 12],
+  [11, 12], [11, 13], [13, 15], [12, 14], [14, 16],
+];
 const LEFT_JOINTS = new Set([11, 13, 15]);
 const RIGHT_JOINTS = new Set([12, 14, 16]);
 
@@ -9,10 +14,12 @@ export function readPoseColors(leftEl, rightEl, otherEl) {
     left: getComputedStyle(leftEl).backgroundColor,
     right: getComputedStyle(rightEl).backgroundColor,
     other: getComputedStyle(otherEl).backgroundColor,
+    outline: getComputedStyle(otherEl).getPropertyValue("--button-text").trim(),
   };
 }
 
 export function drawPose(canvas, pose, colors) {
+  canvas.parentElement.classList.toggle("camera-mirrored", localStorage.getItem("bilateral.camera_mirror") !== "0");
   const ctx = canvas.getContext("2d");
   if (!pose || !pose.keypoints) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -24,6 +31,22 @@ export function drawPose(canvas, pose, colors) {
   }
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
+  // 畫在影像座標系，CSS 縮放時線寬與點大小一起縮放。
+  const scale = pose.width / 640;
+  for (const [a, b] of SKELETON) {
+    const start = pose.keypoints[a];
+    const end = pose.keypoints[b];
+    if (!start || !end) continue;
+    ctx.beginPath();
+    ctx.setLineDash(start[2] < CONF_THRESHOLD || end[2] < CONF_THRESHOLD ? [8 * scale, 6 * scale] : []);
+    ctx.strokeStyle = colors.other;
+    ctx.lineWidth = 3 * scale;
+    ctx.moveTo(start[0], start[1]);
+    ctx.lineTo(end[0], end[1]);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
   for (let i = 0; i < pose.keypoints.length; i += 1) {
     const [x, y, conf] = pose.keypoints[i];
     const color = LEFT_JOINTS.has(i)
@@ -31,15 +54,18 @@ export function drawPose(canvas, pose, colors) {
       : RIGHT_JOINTS.has(i)
         ? colors.right
         : colors.other;
-    const radius = LEFT_JOINTS.has(i) || RIGHT_JOINTS.has(i) ? 6 : 4.5;
+    const radius = (LEFT_JOINTS.has(i) || RIGHT_JOINTS.has(i) ? 12 : 9) * scale;
     ctx.beginPath();
     ctx.arc(x, y, radius, 0, Math.PI * 2);
     if (conf >= CONF_THRESHOLD) {
       ctx.fillStyle = color;
       ctx.fill();
+      ctx.strokeStyle = colors.outline;
+      ctx.lineWidth = 2.2 * scale;
+      ctx.stroke();
     } else {
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.2;
+      ctx.lineWidth = 2.2 * scale;
       ctx.stroke();
     }
   }

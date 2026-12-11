@@ -8,6 +8,7 @@ tauri-build = "2"
 
 [dependencies]
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 main = { path = "../main" }
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 serde = { version = "1", features = ["derive"] }

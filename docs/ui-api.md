@@ -24,7 +24,7 @@
 
 ## 事件
 
-- **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數、相機幀數、姿態推論完成數、被新幀覆蓋丟棄的相機幀數，以及姿態模型載入或推論失敗的最後一個錯誤。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}`；未載入模型時例如 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型"}`。
+- **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數、相機幀數、姿態推論完成數、被新幀覆蓋丟棄的相機幀數，以及姿態模型載入或推論失敗的最後一個錯誤。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":null,"pose_provider_error":null}`；未載入模型時例如 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型","pose_provider":null,"pose_provider_error":null}`。
 - **Pose** 每完成一幀姿態推論送一次。`frame_id` 從 1 依收到相機幀順序編號；`keypoints` 為 COCO 17 點的原圖像素座標與信心 `[x, y, confidence]`，`quality` 為 `"Valid"`、`"LowConfidence"`（左右髖、膝、踝索引 11～16 任一點信心 < 0.5）或 `"NoPerson"`（未偵測到人，此時 `keypoints` 為 `null`）；`infer_ms` 為單幀推論耗時毫秒數。推論失敗時不送此事件，錯誤記於 DeviceStatus 的 `pose_error`。
 
 ```json
@@ -166,3 +166,33 @@
 - **讀數不穩定** 收樣最大與最小讀值差超過 2000 counts。
 - **讀數幾乎沒變，確認砝碼位置** 平均讀值與零點相差小於 1000 counts。
 - **無法儲存校正：…** SQLite 寫入失敗，尾端附資料庫或系統錯誤。
+
+## T19 設定與實際推論引擎
+
+DeviceStatus 的 `pose_provider` 是成功載入後的 `tch`（GPU）或 `CPU`（ort），尚未載入時為 `null`；`pose_provider_error` 為 GPU 載入或執行失敗後改用 CPU 的原因，正常時為 `null`。自動與指定 GPU 都會退回 CPU；CPU 模式不嘗試 GPU。`pose_error` 保留模型或推論錯誤。每幀耗時取最近一次 Pose 的 `infer_ms`，未收到時顯示「—」。設定及專業檢視每秒 Ping 更新狀態。
+
+T19 舊版 JSON 契約範例（保留既有相容性測試；T21 不再使用 TensorRT）：
+```json
+{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"TensorRT","pose_provider_error":null}
+{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"CPU","pose_provider_error":"TensorRT 載入失敗：找不到 DLL"}
+```
+
+設定屬於 Tauri 外殼，沿用序列埠管理 invoke 的方式，不經核心指令通道：
+- `invoke("settings_get")` 回 `{saved,effective,overrides,debug}`。saved 為下次啟動設定，effective 為本次啟動設定，overrides 是環境變數覆蓋欄位名稱；即時踏板狀態仍從 `serial-status` 取得。
+- `invoke("settings_save", {values})` 回 `null`；values 為字串 map，可含 `SERIAL_MODE`（auto／port／off）、`SERIAL_PORT`、`TCP_ADDRESS`、`CAMERA_INDEX`、`CAMERA_FILE`（空值代表實體鏡頭）、`LLM_BASE_URL`、`LLM_MODEL`、`POSE_PROVIDER`（auto／tch／cpu）、`DLL_PATHS`（每行一路徑）。未知欄位不存；金鑰不在白名單。
+- 儲存後踏板模式即時套用，受啟動時環境變數覆蓋約束。TCP 監聽器啟動即建立，實機模式丟棄 TCP 資料；切至模擬後可沿用連線。位址、鏡頭、LLM 與推論引擎／DLL 路徑重開生效。
+- `SERIAL_PORT` 環境變數指定實機埠；DEBUG=1/true 沿用既有測試腳本語意，選模擬輸入（有 SERIAL_PORT 時優先實機）；可用 SERIAL_MODE 明確覆蓋。其他同名環境變數逐欄覆蓋 settings.json。DLL 路徑先加入程序 PATH 再載入核心。
+- 鏡像即時寫入既有 `bilateral.camera_mirror` localStorage，保持 T20 格式（0 關閉，1 開啟）。DEBUG 唯讀；API key 維持 .env／環境，不讀回畫面、不寫入設定檔。
+
+settings_get View 序列化契約測試用完整字串（此例只放推論設定，正常回應含上述所有欄位）：
+```json
+{"saved":{"POSE_PROVIDER":"auto"},"effective":{"POSE_PROVIDER":"cpu"},"overrides":["POSE_PROVIDER"],"debug":true}
+```
+
+T21 使用 `POSE_TORCH_MODEL` 覆蓋 TorchScript 模型路徑；預設為 ONNX 同目錄的 `yolo11n-pose.torchscript`。Windows 使用官方來源 commit `4ce37281a5c41ee1ba3e94e1bc515dec20ac08a6` 的 tch 0.21.0 / libtorch 2.8（0.21.0 未發布到 crates.io）、CUDA:0、FP32；WSL/Linux 不編譯 tch，沿用 ort CPU。舊 `tensorrt` 設定讀入時遷移為 `tch`。額外 DLL 路徑可填入 libtorch 的 lib 目錄，但 libtorch 的直接連結 DLL 也必須在啟動 App 前就能由 PATH 找到（Windows loader 會在設定頁生效前載入）。
+
+新 GPU 狀態範例：
+```json
+{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"tch","pose_provider_error":null}
+{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"CPU","pose_provider_error":"GPU（tch）載入失敗：CUDA 無法使用"}
+```

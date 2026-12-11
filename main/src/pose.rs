@@ -12,6 +12,17 @@ const PAD_VALUE: f32 = 114.0 / 255.0;
 const CANDIDATES: usize = 8400;
 const LOWER_BODY: RangeInclusive<usize> = 11..=16;
 
+#[cfg(all(test, windows))]
+const WARMUP: usize = 5;
+#[cfg(all(test, windows))]
+const SAMPLES: usize = 30;
+// 原圖座標的歐氏距離；FP32 不同後端容許最多 5 px、信心值差 0.05。
+#[cfg(all(test, windows))]
+const MAX_DISTANCE_PX: f32 = 5.0;
+#[cfg(all(test, windows))]
+const MAX_CONFIDENCE_ERROR: f32 = 0.05;
+
+
 // ort 一個程序只能建立一次環境，第二次 build 會失敗，所以全程序共用同一個。
 static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);
 
@@ -32,16 +43,56 @@ pub(crate) struct PoseResult {
 }
 
 pub(crate) struct PoseEngine {
-    session: Session,
+    session: Option<Session>,
+    #[cfg(windows)]
+    gpu: Option<tch::CModule>,
+    #[cfg(windows)]
+    model_path: std::path::PathBuf,
+    pub(crate) provider: String,
+    pub(crate) fallback_reason: Option<String>,
     input_buf: Vec<f32>,
 }
 
 impl PoseEngine {
     pub(crate) fn load(path: &Path, cpu_only: bool) -> Result<Self, String> {
-        Self::try_load(path, cpu_only).map_err(|e| e.to_string())
+        Self::try_load(path, cpu_only).map_err(|e| format!("姿態推論引擎載入失敗：{e}"))
     }
 
     fn try_load(path: &Path, cpu_only: bool) -> Result<Self, Box<dyn Error>> {
+        #[cfg(windows)]
+        let (gpu, fallback_reason) = if cpu_only {
+            (None, None)
+        } else {
+            match Self::load_gpu(path) {
+                Ok(module) => (Some(module), None),
+                Err(error) => (None, Some(format!("GPU（tch）載入失敗：{error}"))),
+            }
+        };
+        // 保留 T19 的非 Windows 原有錯誤字串契約；此平台不載入任何 GPU 後端。
+        #[cfg(not(windows))]
+        let fallback_reason = (!cpu_only).then(|| "TensorRT 載入失敗：此平台不支援 TensorRT".to_owned());
+        #[cfg(windows)]
+        let use_gpu = gpu.is_some();
+        #[cfg(not(windows))]
+        let use_gpu = false;
+        Ok(Self {
+            session: if use_gpu { None } else {
+                Some(Self::load_cpu(path).map_err(|error| match &fallback_reason {
+                    Some(reason) => format!("{reason}；CPU 載入失敗：{error}"),
+                    None => format!("CPU 載入失敗：{error}"),
+                })?)
+            },
+            #[cfg(windows)]
+            gpu,
+            #[cfg(windows)]
+            model_path: path.to_owned(),
+            provider: if use_gpu { "tch" } else { "CPU" }.into(),
+            fallback_reason,
+            input_buf: vec![PAD_VALUE; 3 * (MODEL_SIZE * MODEL_SIZE) as usize],
+        })
+    }
+
+    fn load_cpu(path: &Path) -> Result<Session, Box<dyn Error>> {
         let env = {
             let mut shared = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
             match &*shared {
@@ -49,30 +100,68 @@ impl PoseEngine {
                 None => shared.insert(ort::environment::init().build()?).clone(),
             }
         };
-        let mut providers = Vec::new();
-        #[cfg(windows)]
-        if !cpu_only {
-            let cache_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .with_file_name("data")
-                .join("trt-cache");
-            std::fs::create_dir_all(&cache_dir)?;
-            providers.push(
-                ort::ep::TensorRT::default()
-                    .with_engine_cache(true)
-                    .with_engine_cache_path(cache_dir.to_string_lossy())
-                    .build(),
-            );
-        }
-        #[cfg(not(windows))]
-        let _ = cpu_only;
-        providers.push(ort::ep::CPU::default().build());
+        Ok(Session::builder(&env)?
+            .with_execution_providers([ort::ep::CPU::default().build()])?
+            .commit_from_file(path)?)
+    }
 
-        Ok(Self {
-            session: Session::builder(&env)?
-                .with_execution_providers(providers)?
-                .commit_from_file(path)?,
-            input_buf: vec![PAD_VALUE; 3 * (MODEL_SIZE * MODEL_SIZE) as usize],
-        })
+    #[cfg(windows)]
+    fn load_gpu(path: &Path) -> Result<tch::CModule, Box<dyn Error>> {
+        if !tch::Cuda::is_available() {
+            return Err("CUDA 無法使用，請檢查顯示卡與 libtorch DLL 路徑".into());
+        }
+        let model = std::env::var_os("POSE_TORCH_MODEL")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| path.with_file_name("yolo11n-pose.torchscript"));
+        let mut module = tch::CModule::load_on_device(model, tch::Device::Cuda(0))?;
+        module.f_set_eval()?;
+        Ok(module)
+    }
+
+    #[cfg(windows)]
+    fn run_gpu(module: &tch::CModule, input: &[f32]) -> Result<Vec<f32>, Box<dyn Error>> {
+        let _guard = tch::no_grad_guard();
+        let input = tch::Tensor::f_from_slice(input)?
+            .f_reshape([1, 3, i64::from(MODEL_SIZE), i64::from(MODEL_SIZE)])?
+            .f_to_device(tch::Device::Cuda(0))?;
+        let output = module.forward_ts(&[input])?;
+        if output.size() != [1, 56, CANDIDATES as i64] {
+            return Err(format!("非預期的模型輸出維度：{:?}", output.size()).into());
+        }
+        // 複製回 CPU 會等待 CUDA 完成；計時包含 H2D、模型與 D2H。
+        let output = output.f_to_device(tch::Device::Cpu)?.f_contiguous()?;
+        let mut data = vec![0.0_f32; 56 * CANDIDATES];
+        let len = data.len();
+        output.f_copy_data(&mut data, len)?;
+        Ok(data)
+    }
+
+    fn run_model(&mut self) -> Result<Vec<f32>, Box<dyn Error>> {
+        #[cfg(windows)]
+        if let Some(module) = &self.gpu {
+            match Self::run_gpu(module, &self.input_buf) {
+                Ok(data) => return Ok(data),
+                Err(error) => {
+                    self.fallback_reason = Some(format!("GPU（tch）推論失敗：{error}"));
+                    self.gpu = None;
+                }
+            }
+        }
+        #[cfg(windows)]
+        if self.session.is_none() {
+            self.session = Some(Self::load_cpu(&self.model_path)?);
+            self.provider = "CPU".into();
+        }
+        let session = self.session.as_mut().ok_or("CPU 推論引擎尚未載入")?;
+        let shape = [1usize, 3, MODEL_SIZE as usize, MODEL_SIZE as usize];
+        let input = TensorRef::from_array_view((shape, self.input_buf.as_slice()))?;
+        let outputs = session.run(ort::inputs![input])?;
+        let (out_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
+        if **out_shape != [1, 56, CANDIDATES as i64] {
+            return Err(format!("非預期的模型輸出維度：{out_shape:?}").into());
+        }
+        Ok(data.to_vec())
     }
 
     pub(crate) fn infer(&mut self, jpeg: &[u8]) -> Result<PoseResult, String> {
@@ -105,13 +194,7 @@ impl PoseEngine {
             }
         }
 
-        let shape = [1usize, 3, MODEL_SIZE as usize, MODEL_SIZE as usize];
-        let input = TensorRef::from_array_view((shape, self.input_buf.as_slice()))?;
-        let outputs = self.session.run(ort::inputs![input])?;
-        let (out_shape, data) = outputs[0].try_extract_tensor::<f32>()?;
-        if **out_shape != [1, 56, CANDIDATES as i64] {
-            return Err(format!("非預期的模型輸出維度：{out_shape:?}").into());
-        }
+        let data = self.run_model()?;
 
         let (mut best_col, mut best_conf) = (0, f32::NEG_INFINITY);
         for (col, &conf) in data[4 * CANDIDATES..5 * CANDIDATES].iter().enumerate() {
@@ -177,6 +260,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reports_cpu_provider_and_auto_fallback_with_real_model() {
+        let model = Path::new(env!("CARGO_MANIFEST_DIR")).with_file_name("models").join("yolo11n-pose.onnx");
+        let engine = PoseEngine::load(&model, true).unwrap();
+        assert_eq!(engine.provider, "CPU");
+        assert_eq!(engine.fallback_reason, None);
+        #[cfg(not(windows))]
+        {
+            let engine = PoseEngine::load(&model, false).unwrap();
+            assert_eq!(engine.provider, "CPU");
+            assert_eq!(engine.fallback_reason.as_deref(), Some("TensorRT 載入失敗：此平台不支援 TensorRT"));
+        }
+    }
+
+    #[test]
     fn infers_full_body_occluded_empty_and_rejects_corrupt_jpeg() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let model = root.with_file_name("models").join("yolo11n-pose.onnx");
@@ -219,6 +316,62 @@ mod tests {
 
         assert!(engine.infer(&[0xFF, 0xD8, 0x00, 0x11, 0x22]).is_err());
         assert!(engine.infer(&[]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tch_gpu_matches_ort_cpu_and_reports_warm_timings() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let model = root.with_file_name("models").join("yolo11n-pose.onnx");
+        let data_dir = root.with_file_name("tools").join("testdata/pose");
+        let jpeg = std::fs::read(data_dir.join("full_body.jpg")).unwrap();
+        let started = Instant::now();
+        let mut gpu = PoseEngine::load(&model, false).unwrap();
+        println!("tch 模型載入 {:.3} ms（不建立 TensorRT engine）", started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(gpu.provider, "tch", "GPU 不得以 CPU 備援通過：{:?}", gpu.fallback_reason);
+        let mut cpu = PoseEngine::load(&model, true).unwrap();
+        for _ in 0..WARMUP {
+            gpu.infer(&jpeg).unwrap();
+            cpu.infer(&jpeg).unwrap();
+        }
+        let gpu_result = gpu.infer(&jpeg).unwrap();
+        let cpu_result = cpu.infer(&jpeg).unwrap();
+        assert_eq!(gpu_result.quality, PoseQuality::Valid);
+        assert_eq!(gpu_result.quality, cpu_result.quality);
+        for (index, (a, b)) in gpu_result.keypoints.unwrap().iter()
+            .zip(cpu_result.keypoints.unwrap().iter()).enumerate()
+        {
+            let distance = (a[0] - b[0]).hypot(a[1] - b[1]);
+            assert!(distance <= MAX_DISTANCE_PX, "關節 {index} 距離誤差 {distance} px");
+            assert!((a[2] - b[2]).abs() <= MAX_CONFIDENCE_ERROR, "關節 {index} 信心值誤差超過門檻");
+        }
+        let video = std::fs::read(data_dir.join("sample.mjpeg")).unwrap();
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        while let Some(start) = video[offset..].windows(2).position(|w| w == [0xff, 0xd8]) {
+            let start = offset + start;
+            let end = start + 2 + video[start + 2..].windows(2)
+                .position(|w| w == [0xff, 0xd9]).expect("影片 JPEG 必須完整") + 2;
+            frames.push(&video[start..end]);
+            offset = end;
+        }
+        assert!(!frames.is_empty());
+        for (name, engine) in [("tch GPU", &mut gpu), ("ort CPU", &mut cpu)] {
+            for (source, images) in [("full_body.jpg", vec![jpeg.as_slice()]), ("sample.mjpeg", frames.clone())] {
+                let mut timings = Vec::with_capacity(SAMPLES);
+                for index in 0..SAMPLES {
+                    let started = Instant::now();
+                    engine.infer(images[index % images.len()]).unwrap();
+                    timings.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                let fps = 1000.0 * SAMPLES as f64 / timings.iter().sum::<f64>();
+                timings.sort_by(f64::total_cmp);
+                let p50 = (timings[SAMPLES / 2 - 1] + timings[SAMPLES / 2]) / 2.0;
+                let p95 = timings[(SAMPLES * 95).div_ceil(100) - 1];
+                println!("{name} {source}: 暖機 {WARMUP} 幀，{SAMPLES} 幀 p50={p50:.3} ms p95={p95:.3} ms FPS={fps:.2}（含前後處理與傳輸）");
+            }
+        }
+        assert_eq!(gpu.provider, "tch", "測試期間 GPU 不得退回 CPU：{:?}", gpu.fallback_reason);
     }
 
     #[test]

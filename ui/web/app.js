@@ -1,3 +1,4 @@
+import { initSettings } from "./pages/settings.js";
 import { initHome } from "./pages/home.js";
 import { initDevice } from "./pages/device.js";
 import { initCalibration } from "./pages/calibration.js";
@@ -18,7 +19,7 @@ const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
 const POSE_LABELS = {
   Valid: "偵測到人",
   NoPerson: "未偵測到",
-  LowConfidence: "低信心",
+  LowConfidence: "偵測到人",
 };
 
 const state = {
@@ -96,7 +97,7 @@ function renderStatusBar() {
     statusCamera.classList.add("error");
   } else if (state.lastPose) {
     statusCamera.textContent = `攝影機：${POSE_LABELS[state.lastPose.quality] ?? state.lastPose.quality}`;
-    statusCamera.classList.toggle("error", state.lastPose.quality === "LowConfidence");
+    statusCamera.classList.remove("error");
   } else {
     statusCamera.textContent = "攝影機：等待畫面";
     statusCamera.classList.remove("error");
@@ -183,6 +184,7 @@ for (const btn of document.querySelectorAll("nav button[data-nav]")) {
 
 initHome(app);
 initDevice(app);
+initSettings(app);
 initCalibration(app);
 initGame(app);
 initResult(app);

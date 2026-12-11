@@ -18,6 +18,7 @@
         <button type="button" data-nav="pro">專業檢視</button>
         <button type="button" data-nav="history">歷史</button>
         <button type="button" data-nav="ai">AI 摘要</button>
+        <button type="button" data-nav="settings">設定</button>
       </nav>
       <div class="account" aria-live="polite">
         <select id="status-staff" aria-label="目前登入者"><option value="">登入者：—</option></select>
@@ -72,6 +73,43 @@
       </div>
     </section>
 
+    <section class="screen" data-screen="settings" hidden>
+      <form id="settings-form" class="stack">
+        <h2>設定</h2><p id="settings-debug" class="small"></p>
+        <p class="small">環境變數優先於儲存設定；下方「目前生效」顯示本次啟動的設定。踏板選擇與鏡像可即時生效，其他項目需重開 App。</p>
+        <div class="stack settings-columns">
+        <div class="stack">
+        <div class="box stack"><h3>輸入來源</h3>
+          <label class="field-label">踏板來源（儲存後即時生效）<select name="SERIAL_MODE"><option value="auto">實機：自動偵測</option><option value="port">實機：指定埠</option><option value="off">模擬：TCP 假板子</option></select></label>
+          <div class="row"><label class="field-label" hidden>指定埠<select name="SERIAL_PORT" id="settings-ports"><option value="">請重新整理序列埠</option></select></label><button id="settings-refresh" type="button" class="action">重新整理序列埠</button></div>
+          <label class="field-label">TCP 位址（重開後生效）<input name="TCP_ADDRESS" required></label>
+          <p id="settings-input-effective" class="small"></p><p id="settings-serial" class="small" aria-live="polite"></p>
+        </div>
+        <div class="box stack"><h3>鏡頭</h3>
+          <label class="field-label">來源（重開後生效）<select id="settings-camera-source"><option value="camera">實體鏡頭</option><option value="file">模擬影片（MJPEG）</option></select></label>
+          <label class="field-label">鏡頭編號（重開後生效）<input name="CAMERA_INDEX" type="number" min="0" required></label>
+          <label class="field-label">MJPEG 路徑（重開後生效）<input name="CAMERA_FILE"></label>
+          <label><input id="settings-mirror" type="checkbox"> 鏡像顯示（即時生效）</label>
+          <p id="settings-camera-effective" class="small"></p>
+        </div>
+        </div>
+        <div class="stack">
+        <div class="box stack"><h3>AI 服務</h3>
+          <label class="field-label">LLM 服務位址（重開後生效）<input name="LLM_BASE_URL"></label>
+          <label class="field-label">模型（重開後生效）<input name="LLM_MODEL"></label>
+          <p class="small">金鑰維持由 .env 提供，不顯示、不存入設定檔。</p><p id="settings-ai-effective" class="small"></p>
+        </div>
+        <details class="box stack"><summary>進階設定</summary>
+          <label class="field-label">推論引擎（重開後生效）<select name="POSE_PROVIDER"><option value="auto">自動</option><option value="tch">GPU（tch）</option><option value="cpu">CPU（ort）</option></select></label>
+          <label class="field-label">額外 DLL 路徑，每行一個（重開後生效）<textarea name="DLL_PATHS" rows="4"></textarea></label>
+          <p id="settings-engine-effective" class="small"></p><p id="settings-inference" class="small"></p>
+        </details>
+        </div>
+        </div>
+        <div class="row"><button type="submit" class="action primary">儲存設定</button><span id="settings-message" role="status"></span></div>
+      </form>
+    </section>
+
     <section class="screen" data-screen="device" hidden>
       <div class="split">
         <div class="stack">
@@ -96,17 +134,7 @@
             <div class="metric"><span>踏板連線</span><strong id="dev-link-state">未連線</strong></div>
             <div class="metric"><span>封包完整率</span><strong id="dev-packet-rate">—</strong></div>
           </div>
-          <div class="field-label">
-            <label for="dev-serial-select">踏板序列埠</label>
-            <div class="row serial-row">
-              <select id="dev-serial-select">
-                <option value="auto">自動偵測</option>
-                <option value="off">關閉</option>
-              </select>
-              <button type="button" id="dev-serial-refresh" class="action">重新整理</button>
-            </div>
-            <p id="dev-serial-status" class="small">—</p>
-          </div>
+          <div class="row"><span id="dev-serial-status" class="small">踏板來源：—</span><button type="button" id="dev-open-settings" class="action">到設定頁</button></div>
           <div class="pairs">
             <div class="box" id="dev-lamp-left">
               <span class="small">左腳試踩（不計分）</span>
@@ -127,6 +155,7 @@
 
         <figure class="camera-feed">
           <figcaption id="dev-cam-caption">攝影機狀態：等待畫面</figcaption>
+          <p id="dev-framing-hint" class="small" hidden>下半身不在畫面內，請把鏡頭拉遠或放低，讓全身入鏡</p>
           <div id="dev-cam-idle" class="idle">尚未收到攝影機預覽畫面</div>
           <div id="dev-cam-stage" class="camera-stage" hidden>
             <img id="dev-cam-photo" class="camera-photo" alt="攝影機即時預覽">
@@ -288,6 +317,7 @@
           <div class="stack">
             <figure class="camera-feed">
               <figcaption id="pro-cam-caption">攝影機狀態：等待畫面</figcaption>
+          <p id="pro-framing-hint" class="small" hidden>下半身不在畫面內，請把鏡頭拉遠或放低，讓全身入鏡</p>
               <div id="pro-cam-idle" class="idle">尚未收到攝影機預覽畫面</div>
               <div id="pro-cam-stage" class="camera-stage" hidden>
                 <img id="pro-cam-photo" class="camera-photo" alt="攝影機即時預覽">

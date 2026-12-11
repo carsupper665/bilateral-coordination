@@ -18,8 +18,8 @@ const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const PREVIEW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-pub fn start(debug: bool, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
-    if debug {
+pub fn start(_debug: bool, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
+    {
         if let Some(path) = std::env::var_os("CAMERA_FILE").filter(|v| !v.is_empty()) {
             std::thread::spawn(move || {
                 stream_file_inner(PathBuf::from(path), inputs, Some(app), started_at)
@@ -128,31 +128,76 @@ fn stream_file_inner(
     }
 }
 
+/// Opens the camera, preferring 640x480 MJPEG; webcams that only offer raw YUYV
+/// (common on cheap UVC cameras) fall back to 640x480 YUYV.
+fn open_camera(index: u32) -> Result<Camera, nokhwa::NokhwaError> {
+    let mut last = None;
+    for format in [FrameFormat::MJPEG, FrameFormat::YUYV] {
+        let target = CameraFormat::new(Resolution::new(640, 480), format, 30);
+        let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(target));
+        match Camera::new(CameraIndex::Index(index), requested).and_then(|mut cam| {
+            cam.open_stream()?;
+            Ok(cam)
+        }) {
+            Ok(cam) => return Ok(cam),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.expect("at least one format was tried"))
+}
+
+/// Converts one YUYV 4:2:2 frame to RGB (BT.601) and encodes it as JPEG.
+fn yuyv_to_jpeg(yuyv: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let rgb = yuyv_to_rgb(yuyv, width, height)?;
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode(&rgb, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
+}
+
+fn yuyv_to_rgb(yuyv: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let pixels = (width as usize).checked_mul(height as usize)?;
+    if !width.is_multiple_of(2) || yuyv.len() < pixels * 2 {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let px = |y: u8, u: u8, v: u8, out: &mut Vec<u8>| {
+        let c = y as f32 - 16.0;
+        let d = u as f32 - 128.0;
+        let e = v as f32 - 128.0;
+        let clamp = |x: f32| x.round().clamp(0.0, 255.0) as u8;
+        out.push(clamp(1.164 * c + 1.596 * e));
+        out.push(clamp(1.164 * c - 0.392 * d - 0.813 * e));
+        out.push(clamp(1.164 * c + 2.017 * d));
+    };
+    for q in yuyv[..pixels * 2].chunks_exact(4) {
+        px(q[0], q[1], q[3], &mut rgb);
+        px(q[2], q[1], q[3], &mut rgb);
+    }
+    Some(rgb)
+}
+
 fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
-    let target = CameraFormat::new(Resolution::new(640, 480), FrameFormat::MJPEG, 30);
-    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(target));
     let mut next_preview = None;
     loop {
         if inputs.is_closed() {
             return;
         }
-        let mut camera =
-            match Camera::new(CameraIndex::Index(index), requested).and_then(|mut cam| {
-                cam.open_stream()?;
-                Ok(cam)
-            }) {
-                Ok(cam) => cam,
-                Err(error) => {
-                    eprintln!("Failed to open camera {index}: {error}");
-                    std::thread::sleep(RETRY_INTERVAL);
-                    continue;
-                }
-            };
-        let actual = camera.camera_format().format();
-        if actual != FrameFormat::MJPEG {
-            eprintln!("Camera {index} format is {actual:?}, expected MJPEG; stopping capture");
+        let mut camera = match open_camera(index) {
+            Ok(cam) => cam,
+            Err(error) => {
+                eprintln!("Failed to open camera {index}: {error}");
+                std::thread::sleep(RETRY_INTERVAL);
+                continue;
+            }
+        };
+        let actual = camera.camera_format();
+        if !matches!(actual.format(), FrameFormat::MJPEG | FrameFormat::YUYV) {
+            eprintln!("Camera {index} format is {:?}, expected MJPEG or YUYV; stopping capture", actual.format());
             return;
         }
+        eprintln!("Camera {index} opened: {actual}");
         loop {
             let frame = match camera.frame() {
                 Ok(frame) => frame,
@@ -161,12 +206,24 @@ fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, app: AppHandle, starte
                     break;
                 }
             };
-            if frame.source_frame_format() != FrameFormat::MJPEG {
-                eprintln!("Camera {index} delivered non-MJPEG frame; stopping capture");
-                return;
-            }
             let capture_us = started_at.elapsed().as_micros() as u64;
-            let jpeg = frame.buffer().to_vec();
+            let jpeg = match frame.source_frame_format() {
+                FrameFormat::MJPEG => frame.buffer().to_vec(),
+                FrameFormat::YUYV => {
+                    let res = frame.resolution();
+                    match yuyv_to_jpeg(frame.buffer(), res.width(), res.height()) {
+                        Some(jpeg) => jpeg,
+                        None => {
+                            eprintln!("Camera {index} delivered a bad YUYV frame; skipped");
+                            continue;
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("Camera {index} delivered {other:?} frame; stopping capture");
+                    return;
+                }
+            };
             emit_preview(&app, &mut next_preview, Instant::now(), &jpeg);
             if inputs
                 .blocking_send(Input::CameraFrame { capture_us, jpeg })
@@ -189,6 +246,18 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .with_file_name("tools")
             .join("testdata/pose/sample.mjpeg")
+    }
+
+    #[test]
+    fn yuyv_frames_convert_to_rgb_and_jpeg() {
+        // 2x1: black-ish then white-ish, neutral chroma.
+        let rgb = yuyv_to_rgb(&[16, 128, 235, 128], 2, 1).unwrap();
+        assert_eq!(rgb, vec![0, 0, 0, 255, 255, 255]);
+        assert!(yuyv_to_rgb(&[16, 128, 235], 2, 1).is_none(), "short buffer");
+        assert!(yuyv_to_rgb(&[16, 128, 235, 128, 0, 0], 3, 1).is_none(), "odd width");
+        let frame = vec![128u8; 640 * 480 * 2];
+        let jpeg = yuyv_to_jpeg(&frame, 640, 480).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.ends_with(&[0xFF, 0xD9]));
     }
 
     #[test]

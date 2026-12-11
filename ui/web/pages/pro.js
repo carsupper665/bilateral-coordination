@@ -1,8 +1,10 @@
+import { inferenceText } from "./settings.js";
 import { drawPose, packetIntegrity, readPoseColors } from "../shared.js";
 
 const RATE_WINDOW_MS = 1000;
 const REFRESH_MS = 500;
 const CONF_THRESHOLD = 0.5;
+const TABLE_STORAGE_KEY = "bilateral.show_pose_table";
 const KG_IDS = ["fl", "fr", "rl", "rr"];
 const LINK_LABELS = {
   NeverConnected: "尚未連線",
@@ -10,7 +12,7 @@ const LINK_LABELS = {
   Stale: "資料逾時",
   Disconnected: "中斷",
 };
-const POSE_LABELS = { Valid: "偵測到人", NoPerson: "未偵測到", LowConfidence: "低信心" };
+const POSE_LABELS = { Valid: "偵測到人", NoPerson: "未偵測到", LowConfidence: "偵測到人" };
 const GAME_NOTES = { Paused: "遊戲已暫停", AnomalyPaused: "遊戲因異常暫停" };
 // 髖、膝、踝：COCO 索引，左在前、右在後。
 const JOINT_ROWS = [
@@ -33,11 +35,45 @@ export function initPro(app) {
   const sensorAge = $("sensor-age");
   const poseAge = $("pose-age");
   const camCaption = $("cam-caption");
+  const inference = document.createElement("p");
+  inference.className = "small";
+  camCaption.after(inference);
   const camStage = $("cam-stage");
   const camIdle = $("cam-idle");
   const camImg = $("cam-photo");
   const canvas = $("pose-canvas");
   const poseBody = $("pose-body");
+  const poseTable = poseBody.closest("table");
+  const framingHint = $("framing-hint");
+  const tableToggle = document.createElement("button");
+  tableToggle.type = "button";
+  tableToggle.className = "action";
+  tableToggle.textContent = "顯示關節數值";
+  poseTable.id = "pro-pose-table";
+  tableToggle.setAttribute("aria-controls", poseTable.id);
+  poseTable.before(tableToggle);
+  poseTable.hidden = localStorage.getItem(TABLE_STORAGE_KEY) !== "1";
+  tableToggle.setAttribute("aria-expanded", String(!poseTable.hidden));
+  tableToggle.addEventListener("click", () => {
+    poseTable.hidden = !poseTable.hidden;
+    tableToggle.setAttribute("aria-expanded", String(!poseTable.hidden));
+    localStorage.setItem(TABLE_STORAGE_KEY, poseTable.hidden ? "0" : "1");
+    fitCamera();
+  });
+
+  function fitCamera() {
+    if (app.state.page !== "pro" || window.innerWidth < 1000) return;
+    const column = camStage.closest(".stack");
+    const gap = parseFloat(getComputedStyle(column).gap);
+    const figure = camStage.closest("figure");
+    const bottomSpace = parseFloat(getComputedStyle(document.body).paddingBottom)
+      + parseFloat(getComputedStyle(column.closest(".screen")).paddingBottom) + 2;
+    const height = window.innerHeight - figure.getBoundingClientRect().top - bottomSpace
+      - camCaption.offsetHeight - inference.offsetHeight - framingHint.offsetHeight - tableToggle.offsetHeight
+      - (poseTable.hidden ? 0 : poseTable.offsetHeight + gap) - gap;
+    camImg.style.setProperty("--pro-camera-height", `${Math.max(0, height)}px`);
+  }
+  window.addEventListener("resize", fitCamera);
 
   const sensorTimes = [];
   const poseTimes = [];
@@ -84,26 +120,28 @@ export function initPro(app) {
 
   function renderPose() {
     const pose = app.state.lastPose;
+    inference.textContent = inferenceText(app.state);
     const poseError = app.state.deviceStatus?.pose_error ?? null;
     camCaption.textContent = poseError
-      ? `攝影機狀態：${poseError}`
+      ? "攝影機狀態：推論異常，原因見設定頁"
       : `攝影機狀態：${pose ? (POSE_LABELS[pose.quality] ?? pose.quality) : "等待畫面"}`;
-    camCaption.classList.toggle("error", Boolean(poseError) || pose?.quality === "LowConfidence");
+    framingHint.hidden = pose?.quality !== "LowConfidence";
     poseQuality.textContent = pose ? (POSE_LABELS[pose.quality] ?? pose.quality) : "—";
     poseBody.textContent = "";
     for (const [name, index] of JOINT_ROWS) {
       const point = pose?.keypoints?.[index] ?? null;
       const tr = document.createElement("tr");
-      const cells = [name, point ? Math.round(point[0]) : "—", point ? Math.round(point[1]) : "—", point ? point[2].toFixed(2) : "—"];
-      cells.forEach((text, col) => {
+      const visible = point && point[2] >= CONF_THRESHOLD;
+      const cells = [name, visible ? Math.round(point[0]) : "—", visible ? Math.round(point[1]) : "—", point ? point[2].toFixed(2) : "—"];
+      cells.forEach((text) => {
         const td = document.createElement("td");
         td.textContent = String(text);
-        if (col === 3 && point && point[2] < CONF_THRESHOLD) td.setAttribute("data-low", "");
         tr.appendChild(td);
       });
       poseBody.appendChild(tr);
     }
     drawPose(canvas, pose, colors);
+    fitCamera();
   }
 
   function renderQuality() {
@@ -126,6 +164,7 @@ export function initPro(app) {
     camImg.src = `data:image/jpeg;base64,${base64Jpeg}`;
     camStage.hidden = false;
     camIdle.hidden = true;
+    fitCamera();
   });
   app.onCoreEvent((ev) => {
     const now = performance.now();

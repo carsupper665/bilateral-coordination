@@ -96,7 +96,11 @@ impl SerialHandle {
 }
 
 pub fn start(inputs: AsyncSender<Input>, app: AppHandle, started_at: Instant) -> SerialHandle {
-    let mode = default_mode(std::env::var("SERIAL_PORT").ok().as_deref(), std::env::var("DEBUG").ok().as_deref());
+    let mode = match std::env::var("SERIAL_MODE").as_deref() {
+        Ok("off") => Mode::Off,
+        Ok("auto") => Mode::Auto,
+        _ => default_mode(std::env::var("SERIAL_PORT").ok().as_deref(), std::env::var("DEBUG").ok().as_deref()),
+    };
     tcp_input::set_serial_active(mode != Mode::Off);
     let status = SerialStatus { mode: ModeKind::Off, port: None, state: SerialState::Off, error: None };
     let (tx, rx) = mpsc::channel();
@@ -114,6 +118,7 @@ impl Worker {
         'outer: while !self.inputs.is_closed() {
             match self.mode.clone() {
                 Mode::Off => {
+                    tcp_input::set_serial_active(false);
                     self.set_status(ModeKind::Off, None, SerialState::Off, None);
                     while !self.apply_control(self.rx.recv().map_err(|_| ())?) {}
                 }
@@ -164,7 +169,7 @@ impl Worker {
     fn apply_control(&mut self, ctrl: Option<Mode>) -> bool {
         let Some(next) = ctrl.filter(|m| m != &self.mode) else { self.emit(); return false; };
         (self.mode, self.force_emit) = (next, true);
-        tcp_input::set_serial_active(self.mode != Mode::Off);
+        if self.mode != Mode::Off { tcp_input::set_serial_active(true); }
         true
     }
 

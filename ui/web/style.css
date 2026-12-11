@@ -159,3 +159,88 @@ button:not(:disabled) { cursor: pointer; }
 #lightball-guard-competition .account select { width: auto; min-height: 0; padding: 2px 8px; border-radius: 8px; }
 #lightball-guard-competition .list li label { display: flex; gap: 8px; align-items: center; font-weight: 400; }
 #lightball-guard-competition #ai-reviews li span, #lightball-guard-competition #ai-original { display: block; width: 100%; white-space: pre-wrap; }
+
+/* Desktop header: keep all live status text in one row. */
+@media (min-width: 1000px) {
+  #lightball-guard-competition .top { flex-wrap: nowrap; gap: 8px; padding: 8px 12px; font-size: 13px; }
+  #lightball-guard-competition .brand { flex-shrink: 0; }
+  #lightball-guard-competition nav { flex-wrap: nowrap; gap: 1px; flex-shrink: 0; }
+  #lightball-guard-competition nav button { padding: 6px 5px; white-space: nowrap; }
+  #lightball-guard-competition .account { flex-wrap: nowrap; gap: 3px; font-size: 11px; min-width: 0; }
+  #lightball-guard-competition .account select { width: 124px; flex: 0 0 124px; padding: 2px 4px; }
+  #lightball-guard-competition .status-pill { padding: 2px 4px; letter-spacing: 0; }
+}
+
+/* Short desktop windows: reduce spacing rather than clip page contents. */
+@media (min-width: 1000px) and (max-height: 800px) {
+  #lightball-guard-competition .screen[data-screen="game"],
+  #lightball-guard-competition .screen[data-screen="pro"],
+  #lightball-guard-competition .screen[data-screen="device"] { padding: 16px 20px; }
+  #lightball-guard-competition :is([data-screen="game"], [data-screen="pro"], [data-screen="device"]) .stack { gap: 9px; }
+  #lightball-guard-competition [data-screen="device"] .serial-field { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  #lightball-guard-competition .serial-field > label { font-size: 13px; white-space: nowrap; }
+  #lightball-guard-competition .serial-field .serial-row { flex: 1 1 230px; flex-wrap: nowrap; gap: 6px; min-width: 0; }
+  #lightball-guard-competition .serial-field select { flex: 1 1 110px; min-width: 0; padding: 4px 6px; min-height: 34px; }
+  #lightball-guard-competition .serial-field .action { padding: 4px 8px; min-height: 34px; font-size: 13px; white-space: nowrap; }
+  #lightball-guard-competition #dev-serial-status { flex: 0 1 auto; overflow-wrap: anywhere; }
+  #lightball-guard-competition [data-screen="pro"] .camera-feed .idle { padding: 28px 12px; }
+  #lightball-guard-competition [data-screen="pro"] .camera-stage .camera-photo { max-height: 220px; }
+  #lightball-guard-competition [data-screen="pro"] .pose-table th,
+  #lightball-guard-competition [data-screen="pro"] .pose-table td { padding-block: 3px; }
+}
+
+/* T18: fill desktop windows while preserving the narrow layout. */
+@media (min-width: 1000px) {
+  body { max-width: none; }
+  #lightball-guard-competition {
+    box-sizing: border-box;
+    min-height: calc(100vh - 2 * clamp(8px,2vw,22px));
+    display: flex;
+    flex-direction: column;
+  }
+  #lightball-guard-competition .screen:not([hidden]) { flex: 1 0 auto; }
+  #lightball-guard-competition .lane { grid-template-rows: repeat(8,clamp(34px,calc((100vh - 500px) / 8),96px)); }
+  #lightball-guard-competition .creature {
+    font-size: clamp(14px,calc(5.147vh - 25.735px),39px);
+    width: 2.142857em;
+    height: 1.785714em;
+  }
+  #lightball-guard-competition .creature::before {
+    width: .357143em;
+    height: .571429em;
+    top: -.357143em;
+    left: .642857em;
+  }
+  #lightball-guard-competition :is([data-screen="device"], [data-screen="pro"]) .camera-stage .camera-photo {
+    width: 100%;
+    max-height: none;
+    object-fit: contain;
+  }
+  #lightball-guard-competition [data-screen="device"] .camera-stage .camera-photo { height: max(50vh,calc(100vh - 240px)); }
+  #lightball-guard-competition [data-screen="pro"] .camera-stage .camera-photo { height: max(220px,calc(100vh - 548px)); }
+}
+
+/* T20: mirrored preview and camera-first professional view (app supplement). */
+#lightball-guard-competition .camera-stage.camera-mirrored { transform: scaleX(-1); }
+#lightball-guard-competition :is(#dev-framing-hint, #pro-framing-hint) { padding: 6px 12px; }
+@media (min-width: 1000px) {
+  #lightball-guard-competition [data-screen="pro"] .camera-stage .camera-photo {
+    height: var(--pro-camera-height, 50vh);
+    max-height: none;
+  }
+}
+
+/* app 補充: T19 settings */
+#lightball-guard-competition [data-screen="settings"] form { max-width: 900px; }
+#lightball-guard-competition [data-screen="settings"] .small { overflow-wrap: anywhere; white-space: pre-line; }
+
+/* app supplement: T22 */
+#lightball-guard-competition [data-screen="settings"] form { max-width: none; }
+#lightball-guard-competition [data-screen="settings"] details { align-self: start; }
+#lightball-guard-competition [data-screen="settings"] .settings-columns > .stack { align-content: start; }
+#lightball-guard-competition [data-screen="pro"] .camera-feed .small { color: inherit; padding-inline: 12px; }
+@media (min-width: 1000px) {
+  /* A zero flex basis avoids adding fractional intrinsic heights to free space. */
+  #lightball-guard-competition .screen:not([hidden]) { flex: 1 0 0; }
+  #lightball-guard-competition [data-screen="settings"] .settings-columns { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
+}

@@ -16,7 +16,8 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-native", "tensorrt"] }
+tch = { version = "=0.21.0", git = "https://github.com/LaurentMazare/tch-rs", rev = "4ce37281a5c41ee1ba3e94e1bc515dec20ac08a6" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-native"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

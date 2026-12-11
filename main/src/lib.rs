@@ -102,6 +102,8 @@ pub enum Event {
         pose_frames: u64,
         camera_dropped: u64,
         pose_error: Option<String>,
+        pose_provider: Option<String>,
+        pose_provider_error: Option<String>,
     },
     Pose {
         frame_id: u64,
@@ -304,6 +306,8 @@ struct StreamState {
     pose_frames: u64,
     camera_dropped: u64,
     pose_error: Option<String>,
+    pose_provider: Option<String>,
+    pose_provider_error: Option<String>,
     pose_worker: Option<PoseChannel>,
     last_valid_pose_at: Option<Instant>,
     link: Link,
@@ -468,6 +472,8 @@ impl StreamState {
             pose_frames: 0,
             camera_dropped: 0,
             pose_error,
+            pose_provider: None,
+            pose_provider_error: None,
             pose_worker,
             last_valid_pose_at: None,
             link: Link::default(),
@@ -487,7 +493,8 @@ impl StreamState {
 }
 
 type FrameJob = (u64, u64, Vec<u8>);
-type PoseMsg = Result<Box<Event>, (String, bool)>;
+enum PoseOutput { Frame(Box<Event>), Engine(String, Option<String>) }
+type PoseMsg = Result<PoseOutput, (String, bool)>;
 type PoseChannel = (Arc<Mutex<Option<FrameJob>>>, SyncSender<()>);
 
 fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -> PoseChannel {
@@ -506,13 +513,20 @@ fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -
                 return;
             }
         };
+        if tx.blocking_send(Ok(PoseOutput::Engine(engine.provider.clone(), engine.fallback_reason.clone()))).is_err() { return; }
         while wake_rx.recv().is_ok() {
             let Some((frame_id, capture_us, jpeg)) = shared.lock().ok().and_then(|mut s| s.take())
             else {
                 continue;
             };
-            let msg = match engine.infer(&jpeg) {
-                Ok(r) => Ok(Box::new(Event::Pose {
+            let previous_provider = engine.provider.clone();
+            let previous_reason = engine.fallback_reason.clone();
+            let result = engine.infer(&jpeg);
+            if (engine.provider != previous_provider || engine.fallback_reason != previous_reason)
+                && tx.blocking_send(Ok(PoseOutput::Engine(engine.provider.clone(), engine.fallback_reason.clone()))).is_err()
+            { return; }
+            let msg = match result {
+                Ok(r) => Ok(PoseOutput::Frame(Box::new(Event::Pose {
                     frame_id,
                     capture_us,
                     width: r.width,
@@ -520,7 +534,7 @@ fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -
                     keypoints: r.keypoints,
                     quality: r.quality,
                     infer_ms: r.infer_ms,
-                })),
+                }))),
                 Err(error) => Err((error, false)),
             };
             drop(jpeg);
@@ -574,6 +588,8 @@ async fn handle_command(
                 pose_frames: state.pose_frames,
                 camera_dropped: state.camera_dropped,
                 pose_error: state.pose_error.clone(),
+                pose_provider: state.pose_provider.clone(),
+                pose_provider_error: state.pose_provider_error.clone(),
             };
             let link = Event::Link {
                 state: state.link.state(),
@@ -728,7 +744,11 @@ async fn process_pose(
     events: &mpsc::Sender<Event>,
 ) -> Result<(), ()> {
     match output {
-        Ok(event) => {
+        Ok(PoseOutput::Engine(provider, reason)) => {
+            state.pose_provider = Some(provider);
+            state.pose_provider_error = reason;
+        }
+        Ok(PoseOutput::Frame(event)) => {
             state.pose_frames += 1;
             let now = Instant::now();
             let quality = match &*event {
@@ -1005,6 +1025,8 @@ mod tests {
                 pose_frames: 0,
                 camera_dropped: 0,
                 pose_error: Some("未設定姿態模型".into()),
+                pose_provider: None,
+                pose_provider_error: None,
             })
         );
     }
@@ -1026,6 +1048,8 @@ mod tests {
                 pose_frames: 0,
                 camera_dropped: 0,
                 pose_error: Some("未設定姿態模型".into()),
+                pose_provider: None,
+                pose_provider_error: None,
             })
         );
         handle.events.recv().await.unwrap(); // Ping also emits CalibrationStatus.
@@ -1187,6 +1211,8 @@ mod tests {
                 pose_frames: 0,
                 camera_dropped: 0,
                 pose_error: Some("未設定姿態模型".into()),
+                pose_provider: None,
+                pose_provider_error: None,
             })
         );
     }
@@ -1203,6 +1229,8 @@ mod tests {
                 pose_frames: 0,
                 camera_dropped: 0,
                 pose_error: Some("未設定姿態模型".into()),
+                pose_provider: None,
+                pose_provider_error: None,
             })
         );
     }
@@ -1210,13 +1238,15 @@ mod tests {
     #[test]
     fn command_and_event_json_match_the_contract() {
         let command_json = r#"{"type":"Ping"}"#;
-        let event_json = r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}"#;
+        let event_json = r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":null,"pose_provider_error":null}"#;
         let status = Event::DeviceStatus {
             serial_inputs: 0,
             camera_inputs: 0,
             pose_frames: 0,
             camera_dropped: 0,
             pose_error: None,
+            pose_provider: None,
+            pose_provider_error: None,
         };
         assert_eq!(serde_json::to_string(&Command::Ping).unwrap(), command_json);
         assert_eq!(
@@ -1600,6 +1630,8 @@ mod tests {
                 pose_frames,
                 camera_dropped,
                 pose_error: None,
+                pose_provider: Some(_),
+                pose_provider_error: None,
             } => {
                 assert_eq!(camera_inputs, last_id);
                 assert!(camera_dropped > 0 && pose_frames + camera_dropped == camera_inputs);
@@ -1634,8 +1666,8 @@ mod tests {
     fn pose_and_device_status_json_match_the_contract() {
         let docs = include_str!("../../docs/ui-api.md");
         for json in [
-            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null}"#,
-            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型"}"#,
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":null,"pose_provider_error":null}"#,
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型","pose_provider":null,"pose_provider_error":null}"#,
             r#"{"type":"Pose","frame_id":1,"capture_us":33000,"width":640,"height":480,"keypoints":[[320.0,100.0,0.9375],[328.0,92.0,0.875],[312.0,92.0,0.875],[340.0,96.0,0.75],[300.0,96.0,0.75],[360.0,150.0,0.9375],[280.0,150.0,0.9375],[380.0,220.0,0.875],[260.0,220.0,0.875],[390.0,280.0,0.875],[250.0,280.0,0.875],[345.0,290.0,0.9375],[295.0,290.0,0.9375],[350.0,380.0,0.875],[290.0,380.0,0.875],[355.0,460.0,0.875],[285.0,460.0,0.875]],"quality":"Valid","infer_ms":28}"#,
             r#"{"type":"Pose","frame_id":2,"capture_us":66000,"width":640,"height":480,"keypoints":null,"quality":"NoPerson","infer_ms":25}"#,
         ] {
@@ -2432,5 +2464,32 @@ mod tests {
         assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into() }).await, Event::Drafts { items: vec![approved] });
         drop(handle);
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod settings_contract_tests {
+    use super::Event;
+
+    #[test]
+    fn device_status_tch_matches_contract() {
+        for json in [
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"tch","pose_provider_error":null}"#,
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"CPU","pose_provider_error":"GPU（tch）載入失敗：CUDA 無法使用"}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn device_status_reports_actual_provider_and_fallback_reason() {
+        for json in [
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"TensorRT","pose_provider_error":null}"#,
+            r#"{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"CPU","pose_provider_error":"TensorRT 載入失敗：找不到 DLL"}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+        }
     }
 }
