@@ -54,9 +54,11 @@ export function initPro(app) {
   poseTable.before(tableToggle);
   poseTable.hidden = localStorage.getItem(TABLE_STORAGE_KEY) !== "1";
   tableToggle.setAttribute("aria-expanded", String(!poseTable.hidden));
+  tableToggle.textContent = poseTable.hidden ? "顯示關節數值" : "隱藏關節數值";
   tableToggle.addEventListener("click", () => {
     poseTable.hidden = !poseTable.hidden;
     tableToggle.setAttribute("aria-expanded", String(!poseTable.hidden));
+    tableToggle.textContent = poseTable.hidden ? "顯示關節數值" : "隱藏關節數值";
     localStorage.setItem(TABLE_STORAGE_KEY, poseTable.hidden ? "0" : "1");
     fitCamera();
   });

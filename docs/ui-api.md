@@ -196,3 +196,15 @@ T21 使用 `POSE_TORCH_MODEL` 覆蓋 TorchScript 模型路徑；預設為 ONNX �
 {"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"tch","pose_provider_error":null}
 {"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":"CPU","pose_provider_error":"GPU（tch）載入失敗：CUDA 無法使用"}
 ```
+
+
+### T23 關閉流程
+
+外殼攔截 CloseRequested／ExitRequested 後送 `{"type":"RequestShutdown"}`。核心依當下場次回覆 `{"type":"ShutdownRequested","active":true}` 或 `{"type":"ShutdownRequested","active":false}`；含暫停與異常暫停均視為進行中。進行中須確認「遊戲進行中，關閉會中止本局並存成中止紀錄」，收到進行中回覆後，畫面先送 `{"type":"PauseGame"}`（已暫停或異常暫停時沿用現況），再開啟 App 內的關閉確認 dialog。按「繼續遊戲」或 Esc 取消，不送關閉指令；目前 `resumable` 為 `true` 時送 `{"type":"ResumeGame"}`，沿用同一題重新開始；異常未排除則保留暫停。按「中止並關閉」才送 Shutdown。
+
+確認後送 `{"type":"Shutdown"}`，中止原因為 `AppClosed`；先等待資料庫寫入，再送 `{"type":"ShutdownReady"}`。外殼依序停止鏡頭、關閉序列埠、停止 TCP，再送內部指令 `{"type":"StopCore"}` 停止推論與核心。確認後最多等待 3 秒，逾時強制結束（退出碼 1）；寫入失敗沿用 SaveSession 的 QueryError。
+
+結算完整範例：
+```json
+{"type":"SessionResult","session_id":"S23","user_id":"K01","difficulty":"Basic","format":"Trials","trials":2,"duration_ms":null,"answer_ms":6000,"status":"Aborted","abort_reason":"AppClosed","questions":0,"hits":0,"first_try":0,"misses":0,"left_hits":0,"right_hits":0,"best_streak":0,"rt_left_ms":null,"rt_left_n":0,"rt_right_ms":null,"rt_right_n":0,"badges":[],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":null}
+```

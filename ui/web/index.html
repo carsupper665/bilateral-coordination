@@ -560,6 +560,17 @@
         </div>
       </div>
     </section>
+      <dialog id="shutdown-dialog" aria-labelledby="shutdown-title">
+        <div class="stack">
+          <h3 id="shutdown-title">中止並關閉？</h3>
+          <p class="small">遊戲進行中，關閉會中止本局並存成中止紀錄。</p>
+          <div class="row spread">
+            <button type="button" id="shutdown-cancel" class="action" autofocus>繼續遊戲</button>
+            <button type="button" id="shutdown-confirm" class="action primary">中止並關閉</button>
+          </div>
+        </div>
+      </dialog>
+
   </div>
   <script type="module" src="./app.js"></script>
 </body>

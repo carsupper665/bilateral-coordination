@@ -9,29 +9,32 @@ use nokhwa::{
 };
 use std::{
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 
+static STOP: AtomicBool = AtomicBool::new(false);
+pub fn stop() { STOP.store(true, Ordering::Release); }
+
 const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 const PREVIEW_INTERVAL: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(15));
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-pub fn start(_debug: bool, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
+pub fn start(_debug: bool, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) -> std::thread::JoinHandle<()> {
     {
         if let Some(path) = std::env::var_os("CAMERA_FILE").filter(|v| !v.is_empty()) {
-            std::thread::spawn(move || {
+            return std::thread::spawn(move || {
                 stream_file_inner(PathBuf::from(path), inputs, Some(app), started_at)
             });
-            return;
         }
     }
     let index = std::env::var("CAMERA_INDEX")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0);
-    std::thread::spawn(move || stream_camera(index, inputs, app, started_at));
+    std::thread::spawn(move || stream_camera(index, inputs, app, started_at))
 }
 
 fn allow_preview(next_at: &mut Option<Instant>, now: Instant) -> bool {
@@ -102,6 +105,7 @@ fn stream_file_inner(
     let mut next_preview = None;
     loop {
         for frame in &frames {
+            if STOP.load(Ordering::Acquire) { return; }
             let now = Instant::now();
             if next_tick > now {
                 std::thread::sleep(next_tick - now);
@@ -181,7 +185,7 @@ fn yuyv_to_rgb(yuyv: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, app: AppHandle, started_at: Instant) {
     let mut next_preview = None;
     loop {
-        if inputs.is_closed() {
+        if STOP.load(Ordering::Acquire) || inputs.is_closed() {
             return;
         }
         let mut camera = match open_camera(index) {
@@ -199,6 +203,10 @@ fn stream_camera(index: u32, inputs: mpsc::Sender<Input>, app: AppHandle, starte
         }
         eprintln!("Camera {index} opened: {actual}");
         loop {
+            if STOP.load(Ordering::Acquire) {
+                let _ = camera.stop_stream();
+                return;
+            }
             let frame = match camera.frame() {
                 Ok(frame) => frame,
                 Err(error) => {

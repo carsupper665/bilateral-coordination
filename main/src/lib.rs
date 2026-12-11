@@ -67,6 +67,9 @@ pub enum Command {
     PauseGame,
     ResumeGame,
     EndGame,
+    RequestShutdown,
+    Shutdown,
+    StopCore,
     ListUsers,
     AddUser { user_id: String },
     QuerySessions {
@@ -96,6 +99,8 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Event {
+    ShutdownRequested { active: bool },
+    ShutdownReady,
     DeviceStatus {
         serial_inputs: u64,
         camera_inputs: u64,
@@ -191,6 +196,7 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
     tokio::spawn(async move {
         let mut state = StreamState::new(pose_worker, pose_error, calibration.db.clone());
         state.llm = llm_client;
+        let mut shutting_down = false;
         loop {
             let deadline = calibration.active.as_ref().map(|(_, deadline)| *deadline);
             let stale_deadline = state.link.deadline();
@@ -233,6 +239,9 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                 }
                 command = command_rx.recv() => {
                     let Some(command) = command else { break };
+                    if matches!(command, Command::StopCore) { break; }
+                    if shutting_down { continue; }
+                    shutting_down = matches!(command, Command::Shutdown);
                     if handle_command(
                         command,
                         &mut state,
@@ -249,6 +258,12 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                 }
                 _ = event_tx.closed() => break,
             }
+        }
+        input_rx.close();
+        pose_rx.close();
+        if let Some((_, wake, worker)) = state.pose_worker.take() {
+            drop(wake);
+            let _ = tokio::task::spawn_blocking(move || worker.join()).await;
         }
         calibration.db.close().await;
     });
@@ -495,13 +510,13 @@ impl StreamState {
 type FrameJob = (u64, u64, Vec<u8>);
 enum PoseOutput { Frame(Box<Event>), Engine(String, Option<String>) }
 type PoseMsg = Result<PoseOutput, (String, bool)>;
-type PoseChannel = (Arc<Mutex<Option<FrameJob>>>, SyncSender<()>);
+type PoseChannel = (Arc<Mutex<Option<FrameJob>>>, SyncSender<()>, std::thread::JoinHandle<()>);
 
 fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -> PoseChannel {
     let latest = Arc::new(Mutex::new(None::<FrameJob>));
     let shared = Arc::clone(&latest);
     let (wake_tx, wake_rx) = sync_channel(1);
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let mut engine = match PoseEngine::load(&path, cpu_only) {
             Ok(engine) => engine,
             Err(error) => {
@@ -543,7 +558,7 @@ fn spawn_pose_worker(path: PathBuf, cpu_only: bool, tx: mpsc::Sender<PoseMsg>) -
             }
         }
     });
-    (latest, wake_tx)
+    (latest, wake_tx, worker)
 }
 
 async fn handle_command(
@@ -710,6 +725,14 @@ async fn handle_command(
         Command::ResumeGame => {
             step_or_no_game(state, events, GameInput::Resume).await?;
         }
+        Command::RequestShutdown => {
+            events.send(Event::ShutdownRequested { active: state.game.is_some() }).await.map_err(|_| ())?;
+        }
+        Command::Shutdown => {
+            step_game(state, events, Instant::now(), GameInput::AppClosed).await?;
+            events.send(Event::ShutdownReady).await.map_err(|_| ())?;
+        }
+        Command::StopCore => {}
         Command::EndGame => {
             step_or_no_game(state, events, GameInput::End).await?;
         }
@@ -847,7 +870,7 @@ async fn process_input(
         }
         Input::CameraFrame { capture_us, jpeg } => {
             state.camera_inputs += 1;
-            if let Some((latest, wake_tx)) = &state.pose_worker {
+            if let Some((latest, wake_tx, _)) = &state.pose_worker {
                 if let Ok(mut slot) = latest.lock() {
                     let replaced = slot.replace((state.camera_inputs, capture_us, jpeg)).is_some();
                     if matches!(wake_tx.try_send(()), Err(TrySendError::Disconnected(()))) {
@@ -2308,6 +2331,152 @@ mod tests {
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::Prompt { trial_index: 1, .. }));
         cam_task.abort();
+    }
+
+    #[tokio::test]
+    async fn request_shutdown_without_game_reports_inactive() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        handle.commands.send(Command::RequestShutdown).await.unwrap();
+        let event = handle.events.recv().await.unwrap();
+        let expected = r#"{"type":"ShutdownRequested","active":false}"#;
+        assert_eq!(serde_json::to_string(&event).unwrap(), expected);
+        assert!(include_str!("../../docs/ui-api.md").contains(expected));
+        handle.commands.send(Command::StopCore).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn commands_after_shutdown_emit_no_events_and_do_not_change_users() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("t25-{}-{nonce}.sqlite", std::process::id()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let (mut handle, _) = test_core(url.clone()).await;
+        handle.commands.send(Command::Shutdown).await.unwrap();
+        assert_eq!(handle.events.recv().await, Some(Event::ShutdownReady));
+        for command in [
+            Command::Ping,
+            Command::RequestShutdown,
+            Command::AddUser { user_id: "K02".into() },
+            Command::ListUsers,
+        ] {
+            handle.commands.send(command).await.unwrap();
+        }
+        // StopCore 位於同一個 FIFO，通道關閉表示前面的指令均已處理。
+        handle.commands.send(Command::StopCore).await.unwrap();
+        assert_eq!(time::timeout(Duration::from_secs(2), handle.events.recv()).await.unwrap(), None);
+        let db = store::connect(&url, true).await.unwrap();
+        assert_eq!(store::list_users(&db).await.unwrap(), vec!["K01".to_string()]);
+        db.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_saves_active_and_paused_games_as_app_closed() {
+        for pause in [None, Some(GameInput::Pause), Some(GameInput::Link(LinkState::Disconnected))] {
+            let db = store::connect("sqlite::memory:", true).await.unwrap();
+            store::add_user(&db, "K01").await.unwrap();
+            let config = GameConfig::from_params(StartParams {
+                user_id: "K01".into(), difficulty: Difficulty::Basic, format: Format::Trials,
+                trials: Some(2), duration_ms: None, answer_ms: None,
+            }).unwrap();
+            let (mut game, _) = GameSession::start("S23".into(), config, 23, 0, 0, (true, false));
+            if let Some(input) = pause { game.step(0, input); }
+            let mut state = StreamState::new(None, None, db.clone());
+            state.game = Some(game);
+            state.game_meta = Some(GameMeta {
+                started_at_ms: 1700000000000, source: Source::Simulated,
+                calibration_version: None, trials: vec![],
+            });
+            let mut calibration = CalibrationState { db: db.clone(), current: None, active: None };
+            let (_, mut inputs) = mpsc::channel(1);
+            let (_, mut poses) = mpsc::channel(1);
+            let (events, mut rx) = mpsc::channel(16);
+            handle_command(Command::RequestShutdown, &mut state, &mut calibration, &mut inputs, &mut poses, &events).await.unwrap();
+            assert_eq!(rx.recv().await, Some(Event::ShutdownRequested { active: true }));
+            handle_command(Command::Shutdown, &mut state, &mut calibration, &mut inputs, &mut poses, &events).await.unwrap();
+            let mut result = None;
+            while let Some(event) = rx.recv().await {
+                match event {
+                    Event::SessionResult(value) => result = Some(value),
+                    Event::ShutdownReady => break,
+                    Event::QueryError { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            let result = result.unwrap();
+            let expected = r#"{"type":"SessionResult","session_id":"S23","user_id":"K01","difficulty":"Basic","format":"Trials","trials":2,"duration_ms":null,"answer_ms":6000,"status":"Aborted","abort_reason":"AppClosed","questions":0,"hits":0,"first_try":0,"misses":0,"left_hits":0,"right_hits":0,"best_streak":0,"rt_left_ms":null,"rt_left_n":0,"rt_right_ms":null,"rt_right_n":0,"badges":[],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":null}"#;
+            assert_eq!(serde_json::to_string(&Event::SessionResult(result.clone())).unwrap(), expected);
+            assert!(include_str!("../../docs/ui-api.md").contains(expected));
+            let saved = store::query_sessions(&db, "K01", None, None, None, None).await.unwrap();
+            assert_eq!(saved, vec![result]);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancel_resumes_same_question_without_counting_wait_as_misses() {
+        let db = store::connect("sqlite::memory:", true).await.unwrap();
+        let config = GameConfig::from_params(StartParams {
+            user_id: "K01".into(), difficulty: Difficulty::Basic, format: Format::Timed,
+            trials: None, duration_ms: Some(30000), answer_ms: None,
+        }).unwrap();
+        let (game, initial) = GameSession::start("S24".into(), config, 24, 0, 0, (false, false));
+        let target = initial.iter().find_map(|out| match out {
+            GameOutput::Prompt { target, .. } => Some(*target),
+            _ => None,
+        }).unwrap();
+        let mut state = StreamState::new(None, None, db.clone());
+        state.game = Some(game);
+        state.game_meta = Some(GameMeta {
+            started_at_ms: 1700000000000, source: Source::Simulated,
+            calibration_version: None, trials: vec![],
+        });
+        let mut calibration = CalibrationState { db, current: None, active: None };
+        let (_, mut inputs) = mpsc::channel(1);
+        let (_, mut poses) = mpsc::channel(1);
+        let (events, mut rx) = mpsc::channel(32);
+        handle_command(Command::RequestShutdown, &mut state, &mut calibration, &mut inputs, &mut poses, &events).await.unwrap();
+        assert_eq!(rx.recv().await, Some(Event::ShutdownRequested { active: true }));
+        handle_command(Command::PauseGame, &mut state, &mut calibration, &mut inputs, &mut poses, &events).await.unwrap();
+        let remaining = match rx.recv().await.unwrap() {
+            Event::GameState { phase: GamePhase::Paused, trial_index: 1, remaining_ms, resumable: true, .. } => remaining_ms,
+            event => panic!("{event:?}"),
+        };
+        // 模擬確認框等待 20 秒，持續有有效姿態，不能記漏擊或消耗局長。
+        for ms in (500..=20000).step_by(500) {
+            step_game_at(&mut state, &events, ms, GameInput::Pose(PoseQuality::Valid)).await.unwrap();
+            step_game_at(&mut state, &events, ms, GameInput::Timeout).await.unwrap();
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(state.game_meta.as_ref().unwrap().trials.is_empty());
+        // 取消不送 Shutdown；讓接線時鐘前進到等待結束，再沿用 ResumeGame。
+        state.origin = Instant::now() - Duration::from_millis(20000);
+        handle_command(Command::ResumeGame, &mut state, &mut calibration, &mut inputs, &mut poses, &events).await.unwrap();
+        assert!(matches!(rx.recv().await.unwrap(), Event::GameState {
+            phase: GamePhase::Prompt, trial_index: 1, remaining_ms, ..
+        } if remaining_ms == remaining));
+        assert!(matches!(rx.recv().await.unwrap(), Event::Prompt {
+            trial_index: 1, target: resumed_target, answer_ms: 6000, ..
+        } if resumed_target == target));
+        step_game_at(&mut state, &events, 25999, GameInput::Pose(PoseQuality::Valid)).await.unwrap();
+        step_game_at(&mut state, &events, 25999, GameInput::Timeout).await.unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(state.game_meta.as_ref().unwrap().trials.is_empty());
+        assert!(state.game.is_some());
+    }
+
+    #[test]
+    fn shutdown_json_matches_contract() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [r#"{"type":"RequestShutdown"}"#, r#"{"type":"Shutdown"}"#, r#"{"type":"StopCore"}"#] {
+            let command: Command = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&command).unwrap(), json);
+            assert!(docs.contains(json));
+        }
+        for json in [r#"{"type":"ShutdownRequested","active":true}"#, r#"{"type":"ShutdownRequested","active":false}"#, r#"{"type":"ShutdownReady"}"#] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json));
+        }
     }
 
     #[test]

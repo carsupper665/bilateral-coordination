@@ -57,6 +57,10 @@ export function initSettings(app) {
         label.appendChild(note);
       }
       note.hidden = !view.overrides.includes(field.name);
+      if (["LLM_BASE_URL", "LLM_MODEL"].includes(field.name)) {
+        field.readOnly = !note.hidden;
+        if (field.readOnly) field.value = view.effective[field.name] ?? "";
+      }
     }
     $("camera-source").value = view.saved.CAMERA_FILE ? "file" : "camera";
     form.elements.CAMERA_FILE.disabled = $("camera-source").value !== "file";

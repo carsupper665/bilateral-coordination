@@ -1,16 +1,17 @@
 use main::{Input, Source};
-use std::{io, net::SocketAddr, sync::atomic::{AtomicBool, Ordering}, time::Instant};
+use std::{io, sync::atomic::{AtomicBool, Ordering}, time::Instant};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 
 pub const ADDRESS: &str = "127.0.0.1:9000";
 static SERIAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn set_serial_active(active: bool) { SERIAL_ACTIVE.store(active, Ordering::Release); }
 
+#[cfg(test)]
 pub async fn start(
     address: &str,
     inputs: mpsc::Sender<Input>,
     started_at: Instant,
-) -> io::Result<SocketAddr> {
+) -> io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
     tokio::spawn(async move {
@@ -19,6 +20,11 @@ pub async fn start(
         }
     });
     Ok(address)
+}
+
+pub async fn start_managed(address: &str, inputs: mpsc::Sender<Input>, started_at: Instant) -> io::Result<tokio::task::JoinHandle<()>> {
+    let listener = TcpListener::bind(address).await?;
+    Ok(tokio::spawn(async move { let _ = receive(listener, inputs, started_at).await; }))
 }
 
 async fn receive(

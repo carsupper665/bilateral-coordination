@@ -9,6 +9,8 @@ import { initHistory } from "./pages/history.js";
 import { initLeaderboard } from "./pages/leaderboard.js";
 import { initAi } from "./pages/ai.js";
 
+const SHUTDOWN_PAUSE_TIMEOUT_MS = 2000;
+
 const LINK_LABELS = {
   NeverConnected: "未連線",
   Connected: "已連線",
@@ -194,10 +196,85 @@ initLeaderboard(app);
 initAi(app);
 renderStatusBar();
 
+const shutdownDialog = document.querySelector("#shutdown-dialog");
+let shutdownGameState = null;
+let shutdownPending = false;
+let shutdownPauseReady = null;
+
+async function requestShutdown(active) {
+  if (shutdownPending) return;
+  shutdownPending = true;
+  try {
+    if (!active) {
+      await sendCommand({ type: "Shutdown" });
+      return;
+    }
+    if (!["Paused", "AnomalyPaused"].includes(shutdownGameState?.phase)) {
+      const paused = new Promise((resolve) => { shutdownPauseReady = resolve; });
+      let timer;
+      try {
+        await Promise.race([
+          sendCommand({ type: "PauseGame" }).then(() => paused),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("等待遊戲暫停逾時")), SHUTDOWN_PAUSE_TIMEOUT_MS);
+          }),
+        ]);
+      } catch {
+        shutdownPending = false;
+      } finally {
+        clearTimeout(timer);
+        shutdownPauseReady = null;
+      }
+    }
+    shutdownDialog.showModal();
+    document.querySelector("#shutdown-cancel").focus();
+  } catch (error) {
+    shutdownPending = false;
+    shutdownPauseReady = null;
+    throw error;
+  }
+}
+
+async function finishShutdown(confirm) {
+  try {
+    if (confirm) {
+      await sendCommand({ type: "Shutdown" });
+    } else if (shutdownGameState?.resumable) {
+      await sendCommand({ type: "ResumeGame" });
+    }
+    shutdownDialog.close();
+    if (!confirm) shutdownPending = false;
+  } catch (error) {
+    shutdownPending = false;
+    shutdownPauseReady = null;
+    window.alert(String(error));
+  }
+}
+
+document.querySelector("#shutdown-confirm").addEventListener("click", () => finishShutdown(true));
+document.querySelector("#shutdown-cancel").addEventListener("click", () => finishShutdown(false));
+shutdownDialog.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  finishShutdown(false);
+});
+
 async function bootstrap() {
   const listen = window.__TAURI__?.event?.listen;
   if (!listen) return;
-  await listen("core-event", ({ payload }) => handleCoreEvent(payload));
+  await listen("core-event", ({ payload }) => {
+    if (payload.type === "GameState") {
+      shutdownGameState = payload;
+      if (["Paused", "AnomalyPaused", "Finished"].includes(payload.phase)) {
+        shutdownPauseReady?.();
+        shutdownPauseReady = null;
+      }
+    }
+    if (payload.type === "ShutdownRequested") {
+      requestShutdown(payload.active).catch((error) => window.alert(String(error)));
+      return;
+    }
+    handleCoreEvent(payload);
+  });
   await listen("camera-preview", ({ payload }) => {
     for (const fn of previewListeners) fn(payload);
   });

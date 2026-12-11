@@ -86,9 +86,14 @@ fn open_port(name: &str) -> Result<Box<dyn SerialPort>, String> {
 }
 
 #[derive(Clone)]
-pub struct SerialHandle { tx: Sender<Option<Mode>> }
+pub struct SerialHandle { tx: Sender<Option<Mode>>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, worker: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> }
 
 impl SerialHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.tx.send(None);
+        if let Some(worker) = self.worker.lock().ok().and_then(|mut w| w.take()) { let _ = worker.join(); }
+    }
     pub fn set_mode(&self, spec: ModeSpec) -> Result<(), String> {
         self.tx.send(Some(spec.into_mode()?)).map_err(|_| "序列埠背景執行緒已停止".to_owned())
     }
@@ -104,13 +109,16 @@ pub fn start(inputs: AsyncSender<Input>, app: AppHandle, started_at: Instant) ->
     tcp_input::set_serial_active(mode != Mode::Off);
     let status = SerialStatus { mode: ModeKind::Off, port: None, state: SerialState::Off, error: None };
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || { let _ = Worker { mode, status, force_emit: true, rx, inputs, app, started_at }.run(); });
-    SerialHandle { tx }
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let worker = std::thread::spawn(move || { let _ = Worker { mode, status, force_emit: true, rx, inputs, app, started_at, stop: worker_stop }.run(); });
+    SerialHandle { tx, stop, worker: std::sync::Arc::new(std::sync::Mutex::new(Some(worker))) }
 }
 
 struct Worker {
     mode: Mode, status: SerialStatus, force_emit: bool, rx: Receiver<Option<Mode>>,
     inputs: AsyncSender<Input>, app: AppHandle, started_at: Instant,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Worker {
@@ -120,7 +128,10 @@ impl Worker {
                 Mode::Off => {
                     tcp_input::set_serial_active(false);
                     self.set_status(ModeKind::Off, None, SerialState::Off, None);
-                    while !self.apply_control(self.rx.recv().map_err(|_| ())?) {}
+                    loop {
+                        self.wait_control(RETRY_INTERVAL)?;
+                        if self.mode != Mode::Off { break; }
+                    }
                 }
                 Mode::Auto => {
                     self.set_status(ModeKind::Auto, None, SerialState::Searching, None);
@@ -176,6 +187,7 @@ impl Worker {
     fn wait_control(&mut self, duration: Duration) -> Result<bool, ()> {
         let (deadline, mut changed) = (Instant::now() + duration, false);
         loop {
+            if self.stop.load(std::sync::atomic::Ordering::Acquire) { return Err(()); }
             match self.rx.try_recv() {
                 Ok(ctrl) => changed |= self.apply_control(ctrl),
                 Err(mpsc::TryRecvError::Disconnected) => return Err(()),

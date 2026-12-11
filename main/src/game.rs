@@ -361,6 +361,7 @@ pub(crate) enum GameInput {
     Pause,
     Resume,
     End,
+    AppClosed,
     Timeout,
 }
 
@@ -526,8 +527,9 @@ impl GameSession {
                     out.push(GameOutput::GameError { error: "目前不能繼續".into() });
                 }
             }
-            GameInput::End => {
-                self.finish(now_ms, SessionStatus::Aborted, Some("Manual".into()), &mut out);
+            GameInput::End | GameInput::AppClosed => {
+                let reason = if input == GameInput::AppClosed { "AppClosed" } else { "Manual" };
+                self.finish(now_ms, SessionStatus::Aborted, Some(reason.into()), &mut out);
             }
         }
         out

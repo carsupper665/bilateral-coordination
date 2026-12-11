@@ -244,3 +244,8 @@ button:not(:disabled) { cursor: pointer; }
   #lightball-guard-competition .screen:not([hidden]) { flex: 1 0 0; }
   #lightball-guard-competition [data-screen="settings"] .settings-columns { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
 }
+
+/* app 補充: T23 fractional viewport rounding */
+@media (min-width: 1000px) {
+  #lightball-guard-competition { min-height: calc(100vh - 2 * clamp(8px,2vw,22px) - 1px); }
+}
