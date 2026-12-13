@@ -9,17 +9,26 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
+pub const FORBIDDEN_TERMS: &[&str] = &["確診", "診斷為", "疾病", "治療", "療效", "治癒", "處方", "病症"];
+pub const DRAFT_FORMAT: &str = "請固定分為四段，每段用段名開頭：任務表現／可比變化／來源場次／待確認事項。只寫摘要內容，不要複述或引用任何整理規則（例如「不可用 0 代替」「依規則不自行計算」這類說明）。";
+pub const ERR_REJECTED: &str = "草稿已退回，不能再審核或退回";
 /// 草稿與畫面都要顯示的提醒。
 pub const NOTICE: &str = "草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷";
 pub const ERR_NOT_FOUND: &str = "找不到這份草稿";
 pub const ERR_ALREADY_APPROVED: &str = "草稿已確認，不能再審核";
 pub const ERR_SCOPE_BOTH: &str = "場次與日期區間只能擇一";
+const ANSWER_KEYWORDS: &[&str] = &["作答時間"];
+const DURATION_KEYWORDS: &[&str] = &["整局時間", "限時"];
+const TRIALS_KEYWORDS: &[&str] = &["每局", "每局題數"];
+const VERSION_KEYWORDS: &[&str] = &["校正版本"];
+
 pub const ERR_EMPTY_EDIT: &str = "修改內容不可為空";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DraftStatus {
     Pending,
     Approved,
+    Rejected,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,7 +40,7 @@ pub struct Review {
 }
 
 /// AIDraft：原稿欄位寫入後不再更新；`status` 由審核紀錄推得（有一筆確認就是 `Approved`）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct AiDraft {
     pub draft_id: String,
     pub user_id: String,
@@ -49,6 +58,72 @@ pub struct AiDraft {
     pub reviews: Vec<Review>,
 }
 
+impl Serialize for AiDraft {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("AiDraft", 15)?;
+        out.serialize_field("draft_id", &self.draft_id)?;
+        out.serialize_field("user_id", &self.user_id)?;
+        out.serialize_field("staff_id", &self.staff_id)?;
+        out.serialize_field("status", &self.status)?;
+        out.serialize_field("question", &self.question)?;
+        out.serialize_field("used_sessions", &self.used_sessions)?;
+        out.serialize_field("text", &self.text)?;
+        out.serialize_field("facts", &self.facts)?;
+        out.serialize_field("limits", &self.limits)?;
+        out.serialize_field("unverified_numbers", &self.unverified_numbers)?;
+        out.serialize_field("model", &self.model)?;
+        out.serialize_field("notice", &self.notice)?;
+        out.serialize_field("created_at_ms", &self.created_at_ms)?;
+        out.serialize_field("reviews", &self.reviews)?;
+        out.serialize_field("forbidden_terms", &forbidden_terms(&self.text))?;
+        out.end()
+    }
+}
+
+pub fn forbidden_terms(text: &str) -> Vec<String> {
+    let text = text.replace(NOTICE, "");
+    FORBIDDEN_TERMS.iter().filter(|term| text.contains(**term)).map(|s| (*s).into()).collect()
+}
+
+pub async fn get(db: &SqlitePool, draft_id: &str, staff_id: &str) -> Result<AiDraft, Error> {
+    let mut draft = store::get_draft(db, draft_id).await?.ok_or(ERR_NOT_FOUND)?;
+    if !store::has_grant(db, staff_id, &draft.user_id).await? {
+        return Err(agent::ERR_ACCESS_DENIED.into());
+    }
+    let rejected: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM draft_rejections WHERE draft_id = $1)")
+        .bind(draft_id).fetch_one(db).await?;
+    if rejected { draft.status = DraftStatus::Rejected; }
+    Ok(draft)
+}
+
+pub async fn list(db: &SqlitePool, user_id: &str, staff_id: &str) -> Result<Vec<AiDraft>, Error> {
+    if !store::has_grant(db, staff_id, user_id).await? { return Err(agent::ERR_ACCESS_DENIED.into()); }
+    let mut items = Vec::new();
+    for draft in store::list_drafts(db, user_id).await? { items.push(get(db, &draft.draft_id, staff_id).await?); }
+    Ok(items)
+}
+
+pub async fn reject(db: &SqlitePool, draft_id: &str, staff_id: &str, reason: &str, now_ms: i64) -> Result<AiDraft, Error> {
+    let draft = get(db, draft_id, staff_id).await?;
+    ensure_pending(&draft)?;
+    if reason.trim().is_empty() { return Err("退回原因不可為空".into()); }
+    let mut tx = db.begin().await?;
+    sqlx::query("INSERT INTO draft_reviews (draft_id, staff_id, edited_text, approved, at_ms) VALUES ($1, $2, $3, 0, $4)")
+        .bind(draft_id).bind(staff_id).bind(reason).bind(now_ms).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO draft_rejections (draft_id) VALUES ($1)").bind(draft_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    get(db, draft_id, staff_id).await
+}
+
+fn ensure_pending(draft: &AiDraft) -> Result<(), Error> {
+    match draft.status {
+        DraftStatus::Approved => Err(ERR_ALREADY_APPROVED.into()),
+        DraftStatus::Rejected => Err(ERR_REJECTED.into()),
+        DraftStatus::Pending => Ok(()),
+    }
+}
+
 /// 依 `session_ids` 或日期區間組查詢範圍（兩者擇一；都沒給就是不限日期）。
 pub fn scope(session_ids: Option<Vec<String>>, from_ms: Option<i64>, to_ms: Option<i64>) -> Result<Scope, String> {
     match session_ids {
@@ -61,50 +136,118 @@ pub fn scope(session_ids: Option<Vec<String>>, from_ms: Option<i64>, to_ms: Opti
 /// 文字裡查不到的數字（去重、照出現順序）。某個 fact 的值或完成題數，四捨五入到該數字的小數位數後相等，就算查得到。
 /// 黏在英數字或底線上的數字（場次 ID、`v2` 這類）不算。
 pub fn unverified_numbers(text: &str, facts: &[Fact]) -> Vec<String> {
-    let candidates: Vec<f64> = facts.iter().flat_map(|f| f.value.into_iter().chain([f64::from(f.questions)])).collect();
-    let chars: Vec<char> = text.chars().collect();
-    let attached = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
-    let mut out: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        if !chars[i].is_ascii_digit() {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < chars.len() && chars[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
-            i += 1;
-            while i < chars.len() && chars[i].is_ascii_digit() {
+    unverified_numbers_with(text, facts, &[])
+}
+
+pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str])]) -> Vec<String> {
+    let normalized: String = text.chars().map(|c| match c {
+        '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
+        '．' => '.', _ => c,
+    }).collect();
+    let mut out = Vec::new();
+    for clause in normalized.split(['，', '。', '；', '：', '、', '\n', ',', ';', ':']) {
+        let chars: Vec<char> = clause.chars().collect();
+        let mut i = 0;
+        let mut previous_end = 0;
+        while i < chars.len() {
+            if !chars[i].is_ascii_digit() { i += 1; continue; }
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
                 i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
             }
-        }
-        if attached(start.checked_sub(1).and_then(|p| chars.get(p))) || attached(chars.get(i)) {
-            continue;
-        }
-        let token: String = chars[start..i].iter().collect();
-        let decimals = token.split_once('.').map_or(0, |(_, d)| d.len());
-        let Ok(number) = token.parse::<f64>() else { continue };
-        let scale = 10f64.powi(decimals as i32);
-        let found = candidates.iter().any(|v| ((v * scale).round() / scale - number).abs() < 1e-9);
-        if !found && !out.contains(&token) {
-            out.push(token);
+            let attached = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+            if attached(start.checked_sub(1).and_then(|p| chars.get(p))) || attached(chars.get(i)) { continue; }
+            if chars.windows(10).enumerate().any(|(p, w)| p <= start && start < p + 10
+                && w[..4].iter().all(char::is_ascii_digit) && w[4] == '-'
+                && w[5..7].iter().all(char::is_ascii_digit) && w[7] == '-'
+                && w[8..].iter().all(char::is_ascii_digit)) { continue; }
+            let prefix: String = chars[previous_end..start].iter().collect();
+            previous_end = i;
+            let sign = start.checked_sub(1).filter(|p| *p == 0 || !chars[*p - 1].is_ascii_digit()).map(|p| chars[p]);
+            let signed = matches!(sign, Some('-' | '−' | '－' | '+' | '＋'));
+            let token: String = chars[if signed { start - 1 } else { start }..i].iter().collect();
+            let decimals = token.split_once('.').map_or(0, |(_, d)| d.len());
+            let Ok(magnitude) = chars[start..i].iter().collect::<String>().parse::<f64>() else { continue };
+            let negative = matches!(sign, Some('-' | '−' | '－')) || (!signed
+                && ["縮短", "減少", "下降", "降低", "退步"].iter().any(|w| clause.contains(w)));
+            let number = if negative { -magnitude } else { magnitude };
+            let mut labels: Vec<(usize, usize, Vec<f64>)> = Vec::new();
+            for f in facts {
+                let name = f.name.split('（').next().unwrap_or(&f.name);
+                for label in [f.name.as_str(), name, name.trim_end_matches("變化"), name.trim_end_matches("題數")] {
+                    if let Some(pos) = prefix.rfind(label) {
+                        labels.push((pos + label.len(), label.len(), f.value.into_iter().collect()));
+                    }
+                }
+            }
+            if let Some(pos) = prefix.rfind("完成題數") {
+                labels.push((pos + "完成題數".len(), "完成題數".len(), facts.iter().map(|f| f64::from(f.questions)).collect()));
+            }
+            for (value, keywords) in extra {
+                for label in *keywords {
+                    if let Some(pos) = prefix.rfind(label) {
+                        if *label != "每局" || prefix[pos + label.len()..].chars().all(char::is_whitespace) {
+                            labels.push((pos + label.len(), label.len(), vec![*value]));
+                        }
+                    }
+                }
+            }
+            // 設定標籤存在但沒有設定值時，也不能改用其他 fact 的數字。
+            for label in ["每局題數", "每局", "作答時間", "整局時間", "限時", "校正版本"] {
+                if let Some(pos) = prefix.rfind(label) {
+                    if label != "每局" || prefix[pos + label.len()..].chars().all(char::is_whitespace) {
+                        labels.push((pos + label.len(), label.len(), vec![]));
+                    }
+                }
+            }
+            let best = labels.iter().map(|(end, len, _)| (*end, *len)).max();
+            let candidates: Vec<f64> = if let Some(best) = best {
+                labels.into_iter().filter(|(end, len, _)| (*end, *len) == best).flat_map(|(_, _, v)| v).collect()
+            } else {
+                facts.iter().flat_map(|f| f.value.into_iter().chain([f64::from(f.questions)]))
+                    .chain(extra.iter().map(|(v, _)| *v)).collect()
+            };
+            let scale = 10f64.powi(decimals as i32);
+            if !candidates.iter().any(|v| ((v * scale).round() / scale - number).abs() < 1e-9) && !out.contains(&token) {
+                out.push(token);
+            }
         }
     }
     out
+}
+
+async fn setting_numbers(db: &SqlitePool, staff_id: &str, user_id: &str, ids: &[String]) -> Result<Vec<(f64, &'static [&'static str])>, Error> {
+    let mut numbers = Vec::new();
+    for id in ids {
+        let s = store::find_session(db, id).await?.ok_or_else(|| format!("找不到場次：{id}"))?;
+        if !store::has_grant(db, staff_id, &s.user_id).await? { return Err(agent::ERR_ACCESS_DENIED.into()); }
+        if s.user_id != user_id { return Err(format!("場次 {} 不屬於指定使用者", s.session_id).into()); }
+        numbers.extend(s.trials.map(|v| (f64::from(v), TRIALS_KEYWORDS)));
+        numbers.extend(s.duration_ms.map(|v| (f64::from(v), DURATION_KEYWORDS)));
+        numbers.push((f64::from(s.answer_ms), ANSWER_KEYWORDS));
+        numbers.extend(s.calibration_version.map(|v| (v as f64, VERSION_KEYWORDS)));
+    }
+    Ok(numbers)
+}
+
+pub async fn check_numbers(db: &SqlitePool, staff_id: &str, user_id: &str, used_sessions: &[String], text: &str, facts: &[Fact]) -> Result<Vec<String>, String> {
+    let extra = setting_numbers(db, staff_id, user_id, used_sessions).await.map_err(|e| e.to_string())?;
+    Ok(unverified_numbers_with(text, facts, &extra))
 }
 
 /// 產生草稿：agent 出錯回錯誤訊息，不存草稿。
 pub async fn generate(
     db: &SqlitePool, llm: &LlmClient, staff_id: &str, user_id: &str, scope: Scope, question: &str, now_ms: i64,
 ) -> Result<AiDraft, String> {
-    let reply = agent::ask(db, llm, staff_id, user_id, scope, question).await;
+    let prompt = format!("{question}\n{DRAFT_FORMAT}");
+    let reply = agent::ask(db, llm, staff_id, user_id, scope, &prompt).await;
     if let Some(error) = reply.error {
         return Err(error);
     }
     let text = reply.text.unwrap_or_default();
+    let numbers = check_numbers(db, staff_id, user_id, &reply.used_sessions, &text, &reply.facts).await?;
     let draft = AiDraft {
         draft_id: store::new_draft_id(now_ms),
         user_id: user_id.into(),
@@ -112,7 +255,7 @@ pub async fn generate(
         status: DraftStatus::Pending,
         question: question.into(),
         used_sessions: reply.used_sessions,
-        unverified_numbers: unverified_numbers(&text, &reply.facts),
+        unverified_numbers: numbers,
         text,
         facts: reply.facts,
         limits: reply.limits,
@@ -129,15 +272,17 @@ pub async fn generate(
 pub async fn review(
     db: &SqlitePool, draft_id: &str, staff_id: &str, edited_text: Option<String>, approve: bool, now_ms: i64,
 ) -> Result<AiDraft, Error> {
-    let draft = store::get_draft(db, draft_id).await?.ok_or(ERR_NOT_FOUND)?;
-    if !store::has_grant(db, staff_id, &draft.user_id).await? {
-        return Err(agent::ERR_ACCESS_DENIED.into());
-    }
-    if draft.status == DraftStatus::Approved {
-        return Err(ERR_ALREADY_APPROVED.into());
-    }
+    let draft = get(db, draft_id, staff_id).await?;
+    ensure_pending(&draft)?;
     if edited_text.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err(ERR_EMPTY_EDIT.into());
+    }
+    if approve {
+        let text = edited_text.as_deref().unwrap_or(&draft.text);
+        let numbers = check_numbers(db, staff_id, &draft.user_id, &draft.used_sessions, text, &draft.facts).await?;
+        if !numbers.is_empty() { return Err(format!("有數值對不上場次資料，不能確認：{}", numbers.join("、")).into()); }
+        let terms = forbidden_terms(text);
+        if !terms.is_empty() { return Err(format!("含禁止用語，不能確認：{}", terms.join("、")).into()); }
     }
     let item = Review { staff_id: staff_id.into(), edited_text, approved: approve, at_ms: now_ms };
     store::add_review(db, draft_id, &item).await?;
@@ -265,4 +410,263 @@ mod tests {
         assert_eq!((draft.status, draft.used_sessions.len()), (DraftStatus::Pending, 2));
         assert!(draft.unverified_numbers.is_empty(), "{:?}", draft.unverified_numbers);
     }
+    // 原文直接取自既有真實錄音；本 helper 只建立審核用持久化資料，不模擬 LLM 回應。
+    async fn recorded_draft(db: &SqlitePool) -> AiDraft {
+        let ids = seed_demo(db).await;
+        let recording: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/agent/demo_2_response.json")).unwrap();
+        let text = recording["body"]["choices"][0]["message"]["content"].as_str().unwrap().to_owned();
+        let mut facts = Vec::new();
+        for id in &ids {
+            facts.extend(agent::session_metrics(&store::find_session(db, id).await.unwrap().unwrap()).0);
+        }
+        let draft = AiDraft {
+            draft_id: "RECORDED".into(), user_id: "K01".into(), staff_id: "T01".into(), status: DraftStatus::Pending,
+            question: DEMO_QUESTION.into(), used_sessions: ids, unverified_numbers: unverified_numbers(&text, &facts),
+            text, facts, limits: vec![], model: Some("claude-code-main".into()), notice: NOTICE.into(), created_at_ms: 1, reviews: vec![],
+        };
+        store::save_draft(db, &draft).await.unwrap();
+        draft
+    }
+
+    #[test]
+    fn forbidden_terms_exclude_notice_and_serialize_original_findings() {
+        assert!(forbidden_terms(NOTICE).is_empty());
+        assert_eq!(forbidden_terms(&format!("{NOTICE}。疾病治療疾病")), ["疾病", "治療"]);
+    }
+
+    #[tokio::test]
+    async fn approval_checks_final_text_without_saving_failed_reviews() {
+        let db = memory_db().await;
+        let draft = recorded_draft(&db).await;
+        assert_eq!(serde_json::to_value(&draft).unwrap()["forbidden_terms"], serde_json::json!([]));
+        let id = &draft.draft_id;
+        assert_eq!(review(&db, id, "T01", Some("命中 99999 題".into()), true, 2).await.unwrap_err().to_string(),
+            "有數值對不上場次資料，不能確認：99999");
+        for term in FORBIDDEN_TERMS {
+            assert_eq!(review(&db, id, "T01", Some((*term).into()), true, 3).await.unwrap_err().to_string(),
+                format!("含禁止用語，不能確認：{term}"));
+        }
+        assert!(get(&db, id, "T01").await.unwrap().reviews.is_empty());
+        let saved = review(&db, id, "T01", Some("疾病，命中 99999 題".into()), false, 4).await.unwrap();
+        assert_eq!(saved.reviews.len(), 1);
+        assert_eq!(saved.status, DraftStatus::Pending);
+        // 明確送 null 表示照原稿，不能沿用上一筆修改。
+        let approved = review(&db, id, "T01", None, true, 5).await.unwrap();
+        assert_eq!(approved.status, DraftStatus::Approved);
+        assert_eq!(approved.reviews[1].edited_text, None);
+        assert_eq!(reject(&db, id, "T01", "原因", 6).await.unwrap_err().to_string(), ERR_ALREADY_APPROVED);
+    }
+
+    #[tokio::test]
+    async fn rejection_persists_reason_and_locks_further_review_and_rejection() {
+        let db = memory_db().await;
+        let id = recorded_draft(&db).await.draft_id;
+        assert_eq!(reject(&db, &id, "T01", "  ", 2).await.unwrap_err().to_string(), "退回原因不可為空");
+        let rejected = reject(&db, &id, "T01", "請核對引用", 3).await.unwrap();
+        assert_eq!(rejected.status, DraftStatus::Rejected);
+        assert_eq!(rejected.reviews.len(), 1);
+        assert_eq!(rejected.reviews[0].edited_text.as_deref(), Some("請核對引用"));
+        assert!(!rejected.reviews[0].approved);
+        assert_eq!(get(&db, &id, "T01").await.unwrap(), rejected);
+        assert_eq!(list(&db, "K01", "T01").await.unwrap(), [rejected]);
+        assert_eq!(review(&db, &id, "T01", None, false, 4).await.unwrap_err().to_string(), ERR_REJECTED);
+        assert_eq!(reject(&db, &id, "T01", "再退", 5).await.unwrap_err().to_string(), ERR_REJECTED);
+        assert_eq!(get(&db, &id, "T01").await.unwrap().reviews.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn draft_reads_and_rejection_require_child_grant() {
+        let db = memory_db().await;
+        let id = recorded_draft(&db).await.draft_id;
+        assert_eq!(list(&db, "K01", "T02").await.unwrap_err().to_string(), agent::ERR_ACCESS_DENIED);
+        assert_eq!(get(&db, &id, "T02").await.unwrap_err().to_string(), agent::ERR_ACCESS_DENIED);
+        assert_eq!(reject(&db, &id, "T02", "原因", 2).await.unwrap_err().to_string(), agent::ERR_ACCESS_DENIED);
+        assert!(get(&db, &id, "T01").await.unwrap().reviews.is_empty());
+    }
+
+    #[test]
+    fn extra_settings_verify_only_matching_numbers_without_converting_seconds() {
+        let facts = [fact(Some(8.0), 8)];
+        assert!(unverified_numbers_with("作答時間 6000 ms，每局 10 題", &facts, &[(6000.0, ANSWER_KEYWORDS), (10.0, TRIALS_KEYWORDS)]).is_empty());
+        assert_eq!(unverified_numbers_with("6 秒、12 題", &facts, &[(6000.0, ANSWER_KEYWORDS), (10.0, TRIALS_KEYWORDS)]), ["6", "12"]);
+        assert_eq!(unverified_numbers("作答時間 6000 ms，每局 10 題", &facts), ["6000", "10"]);
+    }
+
+    #[tokio::test]
+    async fn recorded_draft_approves_settings_from_used_sessions_only() {
+        let db = memory_db().await;
+        let draft = recorded_draft(&db).await;
+        let text = format!("{}\n作答時間 6000 ms，每局 10 題，校正版本 2", draft.text);
+        assert_eq!(review(&db, &draft.draft_id, "T01", Some("作答時間 4000 ms".into()), true, 2)
+            .await.unwrap_err().to_string(), "有數值對不上場次資料，不能確認：4000");
+        let approved = review(&db, &draft.draft_id, "T01", Some(text.clone()), true, 3).await.unwrap();
+        assert_eq!(approved.status, DraftStatus::Approved);
+        assert_eq!(approved.reviews[0].edited_text.as_deref(), Some(text.as_str()));
+        assert_eq!(approved.text, draft.text);
+    }
+
+    #[tokio::test]
+    async fn replayed_draft_checks_settings_on_generation_and_approval() {
+        let db = memory_db().await;
+        let draft = demo_draft(&db).await;
+        let text = format!("{}\n作答時間 6000 ms，每局 10 題，校正版本 2", draft.text);
+        let approved = review(&db, &draft.draft_id, "T01", Some(text), true, 2).await.unwrap();
+        assert_eq!(approved.status, DraftStatus::Approved);
+    }
+
+    #[tokio::test]
+    async fn setting_numbers_load_optional_values_and_enforce_session_access() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        assert_eq!(setting_numbers(&db, "T01", "K01", &ids).await.unwrap().into_iter().map(|(v, _)| v).collect::<Vec<_>>(), [10.0, 6000.0, 2.0, 10.0, 6000.0, 2.0]);
+        sqlx::query("UPDATE sessions SET trials = NULL, duration_ms = 30000, calibration_version = NULL WHERE session_id = $1")
+            .bind(&ids[0]).execute(&db).await.unwrap();
+        assert_eq!(setting_numbers(&db, "T01", "K01", &ids[..1]).await.unwrap().into_iter().map(|(v, _)| v).collect::<Vec<_>>(), [30000.0, 6000.0]);
+        assert_eq!(setting_numbers(&db, "T02", "K01", &ids).await.unwrap_err().to_string(), agent::ERR_ACCESS_DENIED);
+        assert!(setting_numbers(&db, "T01", "K02", &ids).await.unwrap_err().to_string().contains("不屬於指定使用者"));
+        assert_eq!(setting_numbers(&db, "T01", "K01", &["MISSING".into()]).await.unwrap_err().to_string(), "找不到場次：MISSING");
+    }
+
+    #[test]
+    fn settings_use_labels_within_the_same_clause() {
+        let facts = [fact(Some(8.0), 8)];
+        let extra = [(6000.0, ANSWER_KEYWORDS), (30000.0, DURATION_KEYWORDS),
+            (10.0, TRIALS_KEYWORDS), (5.0, VERSION_KEYWORDS), (2.0, VERSION_KEYWORDS)];
+        assert!(unverified_numbers_with("作答時間 6000 ms，每局 10 題，校正版本 5", &facts, &extra).is_empty());
+        assert_eq!(unverified_numbers_with("命中 10 題，命中 2", &facts, &extra), ["10", "2"]);
+        for keyword in ANSWER_KEYWORDS {
+            assert!(unverified_numbers_with(&format!("{keyword} 6000"), &facts, &extra).is_empty());
+        }
+        for keyword in DURATION_KEYWORDS {
+            assert!(unverified_numbers_with(&format!("{keyword} 30000"), &facts, &extra).is_empty());
+        }
+        for keyword in TRIALS_KEYWORDS {
+            assert!(unverified_numbers_with(&format!("{keyword} 10"), &facts, &extra).is_empty());
+        }
+        for keyword in VERSION_KEYWORDS {
+            assert!(unverified_numbers_with(&format!("{keyword} 5"), &facts, &extra).is_empty());
+        }
+        assert_eq!(unverified_numbers_with("命中 10 題每局", &facts, &extra), ["10"]);
+        assert!(unverified_numbers_with("命中 8 題", &facts, &extra).is_empty());
+    }
+
+    #[tokio::test]
+    async fn replayed_generation_and_unedited_review_agree_on_numbers() {
+        let db = memory_db().await;
+        let draft = demo_draft(&db).await;
+        let extra = setting_numbers(&db, "T01", "K01", &draft.used_sessions).await.unwrap();
+        assert_eq!(draft.unverified_numbers, unverified_numbers_with(&draft.text, &draft.facts, &extra));
+        let approved = review(&db, &draft.draft_id, "T01", None, true, 2).await.unwrap();
+        assert_eq!(approved.status, DraftStatus::Approved);
+        assert_eq!(approved.text, draft.text);
+        assert_eq!(approved.unverified_numbers, draft.unverified_numbers);
+    }
+
+    #[test]
+    fn tightened_settings_reject_unrelated_counts_and_punctuation() {
+        let facts = [fact(Some(8.0), 8)];
+        let extra = [(10.0, TRIALS_KEYWORDS), (2.0, VERSION_KEYWORDS), (6000.0, ANSWER_KEYWORDS)];
+        for (text, expected) in [
+            ("共命中 10 題", "10"), ("命中題數 10 題", "10"),
+            ("命中題數為 10 題", "10"), ("依設定，命中 10 題", "10"),
+            ("校正版本 2，命中 2 題", "2"), ("作答時間內命中 6000 次", "6000"),
+        ] {
+            assert_eq!(unverified_numbers_with(text, &facts, &extra), [expected], "{text}");
+        }
+        for punctuation in "，。、；：,.;:（）()「」\n".chars() {
+            assert_eq!(unverified_numbers_with(&format!("每局{punctuation}命中 10 題"), &facts, &extra), ["10"]);
+        }
+        for text in ["每局 10 題", "作答時間 6000 ms", "校正版本 2"] {
+            assert!(unverified_numbers_with(text, &facts, &extra).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn signed_facts_and_unsigned_magnitudes_match() {
+        let facts = [fact(Some(-470.95), 8), fact(Some(-1.0), 8), fact(Some(754.5), 8)];
+        for text in ["變化 −470.95 ms", "變化 －1 題", "縮短 470.95 ms", "變化 +754.5 ms",
+            "變化 -470.95 ms", "變化 ＋754.5 ms"] {
+            assert!(unverified_numbers(text, &facts).is_empty(), "{text}");
+        }
+        assert_eq!(unverified_numbers("+470.95、＋1、−754.5、－754.5、-754.5", &facts),
+            ["+470.95", "＋1", "−754.5", "－754.5", "-754.5"]);
+        assert_eq!(unverified_numbers_with("每局 -10 題", &[], &[(10.0, TRIALS_KEYWORDS)]), ["-10"]);
+    }
+
+    #[tokio::test]
+    async fn generation_number_check_uses_settings_loaded_from_store() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        let extra = setting_numbers(&db, "T01", "K01", &ids).await.unwrap();
+        let facts = [fact(Some(8.0), 8)];
+        assert!(unverified_numbers_with("每局 10 題", &facts, &extra).is_empty());
+        assert_eq!(unverified_numbers_with("每局 10 題", &facts, &[]), ["10"]);
+    }
+
+
+    fn label_facts() -> Vec<Fact> {
+        [("命中題數", 9.0), ("命中題數", 9.0), ("完成題數", 10.0),
+            ("右側反應時間變化", -470.95), ("左側反應時間變化", 754.5), ("左側命中變化", -1.0)]
+            .into_iter().enumerate().map(|(i, (name, value))| Fact {
+                name: name.into(), value: Some(value), unit: "".into(), session_id: format!("S{i}"), questions: 10,
+            }).collect()
+    }
+
+    #[tokio::test]
+    async fn check_numbers_checks_all_ticket_examples_with_store_settings() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        sqlx::query("UPDATE sessions SET duration_ms = 30000").execute(&db).await.unwrap();
+        let facts = label_facts();
+        for (text, expected) in [
+            ("命中題數 10 題", "10"), ("共命中 10 題", "10"), ("每局命中 10 題", "10"),
+            ("每局10題命中10題", "10"), ("作答時間內命中 6000 次", "6000"), ("命中 1 題", "1"),
+            ("右側反應時間增加 470.95 ms", "470.95"), ("左側命中增加 1 題", "1"),
+            ("命中 １０ 題", "10"), ("校正版本 2，命中 2 題", "2"),
+        ] {
+            assert_eq!(check_numbers(&db, "T01", "K01", &ids, text, &facts).await.unwrap(), [expected], "{text}");
+        }
+        for text in ["命中題數 9 題", "完成題數 10 題", "每局 10 題", "作答時間 6000 ms",
+            "整局時間 30000 ms", "校正版本 2", "右側反應時間變化 −470.95 ms",
+            "右側反應時間縮短 470.95 ms", "左側反應時間延長 754.5 ms", "左側命中變化 －1 題",
+            "日期 2026-12-12", "作答時間 ６０００．０ ms"] {
+            assert!(check_numbers(&db, "T01", "K01", &ids, text, &facts).await.unwrap().is_empty(), "{text}");
+        }
+        assert_eq!(check_numbers(&db, "T01", "K01", &[], "每局 10 題", &facts).await.unwrap(), ["10"]);
+        assert_eq!(check_numbers(&db, "T02", "K01", &ids, "每局 10 題", &facts).await.unwrap_err(), agent::ERR_ACCESS_DENIED);
+        let range = [fact(Some(7.0), 10), fact(Some(8.0), 10)];
+        assert!(unverified_numbers("命中 7-8 題", &range).is_empty());
+        assert_eq!(unverified_numbers("日期 2026-12-12 命中 7-9 題", &range), ["9"]);
+        assert_eq!(unverified_numbers("右側反應時間變化 470.95 ms", &facts), ["470.95"]);
+    }
+
+    #[tokio::test]
+    async fn generation_calls_check_numbers_and_reads_store_settings() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        // 保留真實錄音不動；調整 store，讓錄音中的 0 只能由設定值核對。
+        sqlx::query("UPDATE sessions SET hits = 9, first_try = 9, misses = 1, left_hits = 4, right_hits = 5, answer_ms = 0")
+            .execute(&db).await.unwrap();
+        let (client, _) = replay_server(&["demo_1_response.json", "demo_2_response.json"]);
+        let draft = generate(&db, &client, "T01", "K01", Scope::Sessions(ids), DEMO_QUESTION, 2).await.unwrap();
+        assert!(unverified_numbers(&draft.text, &draft.facts).contains(&"0".into()));
+        assert!(!draft.unverified_numbers.contains(&"0".into()));
+        assert!(!draft.unverified_numbers.is_empty());
+        assert_eq!(draft.unverified_numbers, check_numbers(&db, "T01", "K01", &draft.used_sessions, &draft.text, &draft.facts).await.unwrap());
+    }
+
+    #[test]
+    fn labels_keep_longest_names_missing_values_and_session_ids() {
+        let mut facts = label_facts();
+        facts.push(Fact { name: "命中題數變化（較 S1）".into(), value: Some(-2.0), ..fact(None, 10) });
+        facts.push(Fact { name: "首次選對".into(), value: None, ..fact(None, 10) });
+        assert!(unverified_numbers("命中題數變化（較 S1） −2 題", &facts).is_empty());
+        assert_eq!(unverified_numbers("首次選對 9 題", &facts), ["9"]);
+        for separator in "，。；：、\n,;:".chars() {
+            assert!(unverified_numbers(&format!("首次選對{separator}9 題"), &facts).is_empty());
+        }
+        assert_eq!(unverified_numbers("左側命中變化 +1 題", &facts), ["+1"]);
+        assert!(unverified_numbers("左側反應時間變化 ＋754.5 ms", &facts).is_empty());
+    }
+
 }

@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"stock-ai/llm-provider-server/internal/providers"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -108,9 +109,11 @@ func (h ClaudeCodeWebHarness) Generate(ctx context.Context, credential string, r
 	if err := verifyHarnessVersion(ctx, h.Executable, ClaudeCodeHarnessVersion, workingDirectory, harnessEnvironment(workingDirectory, "", "")); err != nil {
 		return WebHarnessResponse{}, err
 	}
-	if err := copyHarnessLogin(h.AuthFile, filepath.Join(workingDirectory, ".credentials.json")); err != nil {
+	finishLogin, err := beginClaudeLogin(h.AuthFile, workingDirectory, nil)
+	if err != nil {
 		return WebHarnessResponse{}, err
 	}
+	defer finishLogin()
 	environment := harnessEnvironment(workingDirectory, "ANTHROPIC_API_KEY", credential)
 	prompt, err := webHarnessPrompt(request)
 	if err != nil {
@@ -162,7 +165,12 @@ func acknowledgeClaudeSession(session *claudeHarnessSession, messages []WebHarne
 	session.generated = &cloned[0]
 }
 
-func (h ClaudeCodeWebHarness) generateInDirectory(ctx context.Context, credential string, request WebHarnessRequest, workingDirectory, sessionID string, resume bool, resumeMessages []WebHarnessMessage) (WebHarnessResponse, error) {
+func (h ClaudeCodeWebHarness) generateInDirectory(ctx context.Context, credential string, request WebHarnessRequest, workingDirectory, sessionID string, resume bool, resumeMessages []WebHarnessMessage, loginSnapshot []byte) (WebHarnessResponse, error) {
+	finishLogin, loginErr := beginClaudeLogin(h.AuthFile, workingDirectory, loginSnapshot)
+	if loginErr != nil {
+		return WebHarnessResponse{}, loginErr
+	}
+	defer finishLogin()
 	if err := verifyHarnessVersion(ctx, h.Executable, ClaudeCodeHarnessVersion, workingDirectory, harnessEnvironment(workingDirectory, "", "")); err != nil {
 		return WebHarnessResponse{}, err
 	}
@@ -249,6 +257,58 @@ func prepareHarnessWithLogin(executable, credential string, loginAvailable bool,
 		return "", ErrWebHarnessUnavailable
 	}
 	return workingDirectory, nil
+}
+
+var claudeLoginMu sync.Mutex
+
+// Hold the lock across the CLI invocation so refreshed tokens cannot be overwritten.
+func beginClaudeLogin(source, directory string, snapshot []byte) (func(), error) {
+	if source == "" {
+		return func() {}, nil
+	}
+	claudeLoginMu.Lock()
+	destination := filepath.Join(directory, ".credentials.json")
+	var err error
+	if snapshot == nil {
+		snapshot, err = ReadHarnessLogin(source)
+	}
+	if err == nil && os.WriteFile(destination, snapshot, 0o600) != nil {
+		err = ErrWebHarnessUnavailable
+	}
+	if err != nil {
+		claudeLoginMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		defer claudeLoginMu.Unlock()
+		writeHarnessLogin(source, destination, snapshot)
+	}, nil
+}
+
+func writeHarnessLogin(source, destination string, snapshot []byte) []byte {
+	if source != "" {
+		data, err := os.ReadFile(destination)
+		if err != nil || !json.Valid(data) {
+			return nil
+		}
+		original, err := os.ReadFile(source)
+		if err != nil || !bytes.Equal(original, snapshot) || bytes.Equal(data, original) {
+			return nil
+		}
+		file, err := os.CreateTemp(filepath.Dir(source), ".harness-login-*")
+		if err != nil {
+			return nil
+		}
+		defer os.Remove(file.Name())
+		_, writeErr := file.Write(data)
+		closeErr := file.Close()
+		if writeErr != nil || closeErr != nil || os.Rename(file.Name(), source) != nil {
+			log.Print("CLI 登入資料寫回失敗")
+			return nil
+		}
+		return data
+	}
+	return nil
 }
 
 func copyHarnessLogin(source, destination string) error {

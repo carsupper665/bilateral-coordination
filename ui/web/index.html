@@ -387,6 +387,7 @@
           <tbody id="his-body"></tbody>
         </table>
         <p id="his-empty" class="small">請選擇條件後按「查詢」。</p>
+        <div id="his-summaries" class="stack"></div>
         <div id="his-comparison" class="box comparison stack" hidden></div>
       </div>
     </section>
@@ -423,7 +424,6 @@
             <h3>已保存草稿</h3>
             <ul class="list" id="ai-drafts"></ul>
             <p id="ai-drafts-empty" class="small">還沒有草稿。</p>
-          </div>
           <div class="stack" id="ai-result" hidden>
             <div class="box stack">
               <h3>使用範圍</h3>
@@ -450,6 +450,9 @@
                 <button type="button" id="ai-approve" class="action primary">確認</button>
                 <button type="button" id="ai-save" class="action">只存修改</button>
               </div>
+              <p id="ai-approve-reason" class="error"></p>
+              <label class="field-label">退回原因<input id="ai-reject-reason" type="text"></label>
+              <button id="ai-reject" type="button" class="action">退回</button>
               <p id="ai-status" class="small"></p>
               <ul class="list" id="ai-reviews"></ul>
               <details id="ai-original-box" hidden>
@@ -458,6 +461,15 @@
               </details>
             </div>
           </div>
+          </div>
+            <div class="box stack">
+              <h3>問 AI</h3>
+              <p class="small">對話內容僅供參考，不是正式紀錄</p>
+              <ul id="ai-chat-list" class="list stack" aria-live="polite"></ul>
+              <label class="field-label">問題<textarea id="ai-chat-input" rows="3"></textarea></label>
+              <button id="ai-chat-send" type="button" class="action">送出</button>
+              <p id="ai-chat-pending" class="small" hidden>AI 查詢中…</p>
+            </div>
         </div>
       </div>
     </section>

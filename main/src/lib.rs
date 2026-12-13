@@ -92,8 +92,10 @@ pub enum Command {
         session_ids: Option<Vec<String>>, from_ms: Option<i64>, to_ms: Option<i64>, question: String,
     },
     ReviewDraft { draft_id: String, staff_id: String, edited_text: Option<String>, approve: bool },
-    ListDrafts { user_id: String },
-    GetDraft { draft_id: String },
+    AskAgent { request_id: String, staff_id: String, user_id: String, history: Vec<agent::ChatTurn>, question: String },
+    RejectDraft { draft_id: String, staff_id: String, reason: String },
+    ListDrafts { user_id: String, staff_id: String },
+    GetDraft { draft_id: String, staff_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,6 +165,8 @@ pub enum Event {
     Draft { request_id: Option<String>, draft: AiDraft },
     Drafts { items: Vec<AiDraft> },
     DraftError { request_id: String, error: String },
+    AgentAnswer { request_id: String, text: String, used_sessions: Vec<String>, tools: Vec<String> },
+    AgentError { request_id: String, message: String },
     QueryError { request: String, error: String },
 }
 
@@ -459,17 +463,18 @@ async fn run_query(db: &SqlitePool, command: Command) -> Event {
                 .await
                 .map(|draft| Event::Draft { request_id: None, draft }),
         ),
-        Command::ListDrafts { user_id } => (
-            "ListDrafts",
-            store::list_drafts(db, &user_id).await.map(|items| Event::Drafts { items }),
+        Command::RejectDraft { draft_id, staff_id, reason } => (
+            "RejectDraft",
+            summary::reject(db, &draft_id, &staff_id, &reason, unix_now_ms()).await
+                .map(|draft| Event::Draft { request_id: None, draft }),
         ),
-        Command::GetDraft { draft_id } => (
+        Command::ListDrafts { user_id, staff_id } => (
+            "ListDrafts",
+            summary::list(db, &user_id, &staff_id).await.map(|items| Event::Drafts { items }),
+        ),
+        Command::GetDraft { draft_id, staff_id } => (
             "GetDraft",
-            match store::get_draft(db, &draft_id).await {
-                Ok(Some(draft)) => Ok(Event::Draft { request_id: None, draft }),
-                Ok(None) => Err(summary::ERR_NOT_FOUND.into()),
-                Err(error) => Err(error),
-            },
+            summary::get(db, &draft_id, &staff_id).await.map(|draft| Event::Draft { request_id: None, draft }),
         ),
         other => return Event::GameError { error: format!("不是查詢指令：{other:?}") },
     };
@@ -735,6 +740,23 @@ async fn handle_command(
         Command::StopCore => {}
         Command::EndGame => {
             step_or_no_game(state, events, GameInput::End).await?;
+        }
+        Command::AskAgent { request_id, staff_id, user_id, history, question } => {
+            let (db, llm, events) = (state.db.clone(), state.llm.clone(), events.clone());
+            tokio::spawn(async move {
+                let event = match llm {
+                    Err(message) => Event::AgentError { request_id, message },
+                    Ok(llm) => {
+                        let scope = agent::Scope::DateRange { from_ms: None, to_ms: None };
+                        let reply = agent::ask_with_history(&db, &llm, &staff_id, &user_id, scope, &question, &history).await;
+                        match reply.error {
+                            Some(message) => Event::AgentError { request_id, message },
+                            None => Event::AgentAnswer { request_id, text: reply.text.unwrap_or_default(), used_sessions: reply.used_sessions, tools: reply.tools },
+                        }
+                    }
+                };
+                let _ = events.send(event).await;
+            });
         }
         Command::GenerateDraft { request_id, staff_id, user_id, session_ids, from_ms, to_ms, question } => {
             // 摘要要等 LLM，在獨立 task 跑，不擋主迴圈。
@@ -2526,7 +2548,7 @@ mod tests {
         );
     }
 
-    const DRAFT_JSON: &str = r#"{"type":"Draft","request_id":"r1","draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Pending","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[]}}"#;
+    const DRAFT_JSON: &str = r#"{"type":"Draft","request_id":"r1","draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Pending","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[],"forbidden_terms":[]}}"#;
 
     #[test]
     fn draft_commands_and_events_json_match_the_contract() {
@@ -2536,8 +2558,8 @@ mod tests {
             r#"{"type":"GenerateDraft","request_id":"r2","staff_id":"T01","user_id":"K01","session_ids":null,"from_ms":1765000000000,"to_ms":null,"question":"整理這週的紀錄"}"#,
             r#"{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":null,"approve":true}"#,
             r#"{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":"修改後的文字","approve":false}"#,
-            r#"{"type":"ListDrafts","user_id":"K01"}"#,
-            r#"{"type":"GetDraft","draft_id":"D1765400000000-000000001"}"#,
+            r#"{"type":"ListDrafts","user_id":"K01","staff_id":"T01"}"#,
+            r#"{"type":"GetDraft","draft_id":"D1765400000000-000000001","staff_id":"T01"}"#,
         ] {
             let command: Command = serde_json::from_str(json).unwrap();
             assert_eq!(serde_json::to_string(&command).unwrap(), json);
@@ -2545,7 +2567,7 @@ mod tests {
         }
         for json in [
             DRAFT_JSON,
-            r#"{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Approved","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":null,"approved":true,"at_ms":1765400100000}]}}"#,
+            r#"{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Approved","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":null,"approved":true,"at_ms":1765400100000}],"forbidden_terms":[]}}"#,
             r#"{"type":"Drafts","items":[]}"#,
             r#"{"type":"DraftError","request_id":"r1","error":"無存取權"}"#,
             r#"{"type":"DraftError","request_id":"r1","error":"LLM 服務尚未設定"}"#,
@@ -2554,6 +2576,15 @@ mod tests {
             assert_eq!(serde_json::to_string(&event).unwrap(), json);
             assert!(docs.contains(json), "missing event in ui-api.md: {json}");
         }
+    }
+
+    #[test]
+    fn rejected_draft_json_matches_the_contract() {
+        let expected = r#"{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Rejected","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":"請重新核對引用場次","approved":false,"at_ms":1765400100000}],"forbidden_terms":[]}}"#;
+        let event: Event = serde_json::from_str(expected).unwrap();
+        assert!(matches!(&event, Event::Draft { request_id: None, draft } if draft.status == summary::DraftStatus::Rejected));
+        assert_eq!(serde_json::to_string(&event).unwrap(), expected);
+        assert!(include_str!("../../docs/ui-api.md").contains(expected));
     }
 
     fn generate_cmd(request_id: &str, staff_id: &str, session_ids: Option<Vec<String>>, from_ms: Option<i64>) -> Command {
@@ -2580,9 +2611,9 @@ mod tests {
             recv_draft_result(&mut handle).await,
             Event::DraftError { request_id: "r1".into(), error: "LLM 服務尚未設定".into() }
         );
-        assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into() }).await, Event::Drafts { items: vec![] });
+        assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into(), staff_id: "T01".into() }).await, Event::Drafts { items: vec![] });
         assert_eq!(
-            ask(&mut handle, Command::GetDraft { draft_id: "D_NONE".into() }).await,
+            ask(&mut handle, Command::GetDraft { draft_id: "D_NONE".into(), staff_id: "T01".into() }).await,
             query_error("GetDraft", "找不到這份草稿")
         );
         let review = Command::ReviewDraft { draft_id: "D_NONE".into(), staff_id: "T01".into(), edited_text: None, approve: true };
@@ -2627,13 +2658,61 @@ mod tests {
         let Event::Draft { request_id: None, draft: approved } = ask(&mut handle, review("T01")).await else { panic!("expected Draft") };
         assert_eq!((approved.status, approved.reviews.len(), approved.text == draft.text), (summary::DraftStatus::Approved, 1, true));
         assert_eq!(
-            ask(&mut handle, Command::GetDraft { draft_id: draft.draft_id.clone() }).await,
+            ask(&mut handle, Command::GetDraft { draft_id: draft.draft_id.clone(), staff_id: "T01".into() }).await,
             Event::Draft { request_id: None, draft: approved.clone() }
         );
-        assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into() }).await, Event::Drafts { items: vec![approved] });
+        assert_eq!(ask(&mut handle, Command::ListDrafts { user_id: "K01".into(), staff_id: "T01".into() }).await, Event::Drafts { items: vec![approved] });
         drop(handle);
         let _ = std::fs::remove_file(path);
     }
+    #[tokio::test]
+    async fn chat_events_follow_core_background_task_and_recorded_answer() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("t26-{}-{nonce}.sqlite", std::process::id()));
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let db = store::connect(&url, false).await.unwrap();
+        store::add_user(&db, "K01").await.unwrap();
+        agent::tests::seed_demo(&db).await;
+        db.close().await;
+        let (llm_url, _) = agent::tests::replay_url(&["demo_1_response.json", "demo_2_response.json"]);
+        let mut handle = spawn(Config { database_url: url, llm_base_url: llm_url, llm_model: "claude-code-main".into(), ..Config::default() }).await.unwrap();
+        for (id, staff) in [("denied", "T02"), ("ok", "T01")] {
+            handle.commands.send(Command::AskAgent { request_id: id.into(), staff_id: staff.into(), user_id: "K01".into(), history: vec![], question: agent::DEMO_QUESTION.into() }).await.unwrap();
+            loop {
+                match handle.events.recv().await.unwrap() {
+                    Event::AgentError { request_id, message } => {
+                        assert_eq!(id, "denied");
+                        assert_eq!((request_id.as_str(), message.as_str()), (id, "無存取權"));
+                        break;
+                    }
+                    Event::AgentAnswer { request_id, text, used_sessions, tools } => {
+                        assert_eq!((id, request_id.as_str()), ("ok", id));
+                        let recorded: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/agent/demo_2_response.json")).unwrap();
+                        assert_eq!(text, recorded["body"]["choices"][0]["message"]["content"].as_str().unwrap());
+                        assert_eq!(used_sessions, ["S_DEMO_1", "S_DEMO_2"]);
+                        assert_eq!(tools, ["get_metrics", "check_quality"]);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(handle);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn chat_without_llm_configuration_returns_correlated_error() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        handle.commands.send(Command::AskAgent { request_id: "c1".into(), staff_id: "T01".into(), user_id: "K01".into(), history: vec![], question: agent::DEMO_QUESTION.into() }).await.unwrap();
+        loop {
+            if let Event::AgentError { request_id, message } = handle.events.recv().await.unwrap() {
+                assert_eq!((request_id.as_str(), message.as_str()), ("c1", "LLM 服務尚未設定"));
+                break;
+            }
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -2661,4 +2740,26 @@ mod settings_contract_tests {
             assert_eq!(serde_json::to_string(&event).unwrap(), json);
         }
     }
+    #[test]
+    fn chat_and_reject_json_match_documented_complete_strings() {
+        let docs = include_str!("../../docs/ui-api.md");
+        for json in [
+            r#"{"type":"AskAgent","request_id":"c1","staff_id":"T01","user_id":"K01","history":[{"role":"user","text":"前一題"},{"role":"assistant","text":"前一答"}],"question":"最近表現如何"}"#,
+            r#"{"type":"RejectDraft","draft_id":"D1","staff_id":"T01","reason":"請核對引用"}"#,
+        ] {
+            let cmd: crate::Command = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&cmd).unwrap(), json);
+            assert!(docs.contains(json));
+        }
+        for json in [
+            r#"{"type":"AgentAnswer","request_id":"c1","text":"任務紀錄","used_sessions":["S1"],"tools":["get_metrics","check_quality"]}"#,
+            r#"{"type":"AgentError","request_id":"c1","message":"無存取權"}"#,
+        ] {
+            let event: Event = serde_json::from_str(json).unwrap();
+            assert_eq!(serde_json::to_string(&event).unwrap(), json);
+            assert!(docs.contains(json));
+        }
+    }
+
+
 }

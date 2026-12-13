@@ -296,9 +296,13 @@ func GenerateClaudeSession(ctx context.Context, sessions *ClaudeSessions, key, c
 		}
 		session = fresh
 	}
+	authFile := ""
+	if len(loginSnapshot) != 0 {
+		authFile = HarnessPath("LLM_SERVER_CLAUDE_AUTH_FILE")
+	}
 	resume := len(resumeMessages) != 0
-	response, invokeErr := (ClaudeCodeWebHarness{Executable: sessions.Executable(), Effort: effort}).generateInDirectory(
-		ctx, credential, request, session.workingDirectory, session.sessionID, resume, resumeMessages)
+	response, invokeErr := (ClaudeCodeWebHarness{Executable: sessions.Executable(), AuthFile: authFile, Effort: effort}).generateInDirectory(
+		ctx, credential, request, session.workingDirectory, session.sessionID, resume, resumeMessages, loginSnapshot)
 	if invokeErr == nil {
 		acknowledgeClaudeSession(session, request.Messages, response)
 		response.SessionMode = "cold"
@@ -326,8 +330,8 @@ func GenerateClaudeSession(ctx context.Context, sessions *ClaudeSessions, key, c
 	if replaceErr != nil {
 		return WebHarnessResponse{}, replaceErr
 	}
-	response, coldErr := (ClaudeCodeWebHarness{Executable: sessions.Executable(), Effort: effort}).generateInDirectory(
-		ctx, credential, request, cold.workingDirectory, cold.sessionID, false, nil)
+	response, coldErr := (ClaudeCodeWebHarness{Executable: sessions.Executable(), AuthFile: authFile, Effort: effort}).generateInDirectory(
+		ctx, credential, request, cold.workingDirectory, cold.sessionID, false, nil, loginSnapshot)
 	if coldErr == nil {
 		acknowledgeClaudeSession(cold, request.Messages, response)
 		response.SessionMode = "cold"

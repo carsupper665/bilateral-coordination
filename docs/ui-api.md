@@ -19,7 +19,7 @@
   - `ListStaff` 回 `Staff`（專業人員清單，供畫面選擇目前登入者）；`ListGrantedUsers` 依 `staff_id` 回 `Users`（該人員有權限查詢的使用者代號清單，找不到人員時回 `QueryError`）。
   - **摘要草稿**：`GenerateDraft` 請 AI 依任務紀錄整理繁體中文草稿，回 `Draft`（`request_id` 帶回原值）或 `DraftError`。`session_ids` 與日期區間（`from_ms`、`to_ms`）擇一，兩個都給回錯誤；`session_ids` 為 `null` 時依日期區間（都是 `null` 表示不限）。要等 AI，可能數十秒，核心在背景跑，不擋其他指令。只有對該 `user_id` 有授權的 `staff_id` 能產生（同 `ListGrantedUsers`）。草稿一律先是 `"Pending"`（待審核）。
   - `ReviewDraft` 審核草稿：`edited_text` 為 `null` 表示照原稿，`approve: true` 變 `"Approved"`（已確認）。每次審核新增一筆 `reviews`，原稿 `text` 永遠不變；已確認的草稿不能再審核。對該使用者沒授權回「無存取權」。回 `Draft`（`request_id` 為 `null`）。`ListDrafts` 依 `user_id` 回 `Drafts`（新到舊）；`GetDraft` 回 `Draft`。這三個失敗回 `QueryError`（例如「找不到這份草稿」「草稿已確認，不能再審核」「無存取權」）。
-  - 草稿指令範例：`{"type":"GenerateDraft","request_id":"r1","staff_id":"T01","user_id":"K01","session_ids":["S_DEMO_1","S_DEMO_2"],"from_ms":null,"to_ms":null,"question":"請整理這兩次的命中題數"}`、`{"type":"GenerateDraft","request_id":"r2","staff_id":"T01","user_id":"K01","session_ids":null,"from_ms":1765000000000,"to_ms":null,"question":"整理這週的紀錄"}`、`{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":null,"approve":true}`、`{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":"修改後的文字","approve":false}`、`{"type":"ListDrafts","user_id":"K01"}`、`{"type":"GetDraft","draft_id":"D1765400000000-000000001"}`。
+  - 草稿指令範例：`{"type":"GenerateDraft","request_id":"r1","staff_id":"T01","user_id":"K01","session_ids":["S_DEMO_1","S_DEMO_2"],"from_ms":null,"to_ms":null,"question":"請整理這兩次的命中題數"}`、`{"type":"GenerateDraft","request_id":"r2","staff_id":"T01","user_id":"K01","session_ids":null,"from_ms":1765000000000,"to_ms":null,"question":"整理這週的紀錄"}`、`{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":null,"approve":true}`、`{"type":"ReviewDraft","draft_id":"D1765400000000-000000001","staff_id":"T01","edited_text":"修改後的文字","approve":false}`、`{"type":"ListDrafts","user_id":"K01","staff_id":"T01"}`、`{"type":"GetDraft","draft_id":"D1765400000000-000000001","staff_id":"T01"}`。
   - 指令範例：`{"type":"ListUsers"}`、`{"type":"AddUser","user_id":"K01"}`、`{"type":"QuerySessions","user_id":"K01","from_ms":1700000000000,"to_ms":null,"difficulty":"Basic","format":null}`、`{"type":"GetSession","session_id":"S1700000000000"}`、`{"type":"CompareSessions","user_id":"K01","difficulty":null,"format":"Trials"}`、`{"type":"GetPersonalBest","session_id":"S1700000000000"}`、`{"type":"GetLeaderboard","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":6000}`、`{"type":"GetGoalBadge","user_id":"K01"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":"SharpGuard"}`、`{"type":"SetGoalBadge","user_id":"K01","badge":null}`、`{"type":"ListStaff"}`、`{"type":"ListGrantedUsers","staff_id":"T01"}`。
 
 ## 事件
@@ -86,11 +86,11 @@
 - **Drafts** `ListDrafts` 的回應。**DraftError** `GenerateDraft` 失敗（無存取權、沒有有效資料、場次與日期區間只能擇一、LLM 未設定或出錯），不會產生草稿。
 
 ```json
-{"type":"Draft","request_id":"r1","draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Pending","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[]}}
+{"type":"Draft","request_id":"r1","draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Pending","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[],"forbidden_terms":[]}}
 ```
 
 ```json
-{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Approved","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":null,"approved":true,"at_ms":1765400100000}]}}
+{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Approved","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":null,"approved":true,"at_ms":1765400100000}],"forbidden_terms":[]}}
 ```
 
 ```json
@@ -207,4 +207,29 @@ T21 使用 `POSE_TORCH_MODEL` 覆蓋 TorchScript 模型路徑；預設為 ONNX �
 結算完整範例：
 ```json
 {"type":"SessionResult","session_id":"S23","user_id":"K01","difficulty":"Basic","format":"Trials","trials":2,"duration_ms":null,"answer_ms":6000,"status":"Aborted","abort_reason":"AppClosed","questions":0,"hits":0,"first_try":0,"misses":0,"left_hits":0,"right_hits":0,"best_streak":0,"rt_left_ms":null,"rt_left_n":0,"rt_right_ms":null,"rt_right_n":0,"badges":[],"started_at_ms":1700000000000,"source":"Simulated","calibration_version":null}
+```
+
+### T26 聊天、審核與授權
+
+AskAgent 在背景執行相同四工具迴圈；查詢範圍為本次孩子的全部場次。history 只接受 user／assistant，最多保留最後 10 則，排在系統提示之後、當前問題之前。聊天不存入資料庫。工具不可讀取其他孩子，即使登入者也有該孩子授權。
+
+```json
+{"type":"AskAgent","request_id":"c1","staff_id":"T01","user_id":"K01","history":[{"role":"user","text":"前一題"},{"role":"assistant","text":"前一答"}],"question":"最近表現如何"}
+{"type":"AgentAnswer","request_id":"c1","text":"任務紀錄","used_sessions":["S1"],"tools":["get_metrics","check_quality"]}
+{"type":"AgentError","request_id":"c1","message":"無存取權"}
+{"type":"RejectDraft","draft_id":"D1","staff_id":"T01","reason":"請核對引用"}
+```
+
+AgentAnswer.tools 依本次實際呼叫順序保留工具名稱（含重複）。AgentError.message 為繁體中文。聊天與草稿皆要求純文字；草稿額外要求任務表現／可比變化／來源場次／待確認事項四段。
+
+Draft.draft 與 Drafts.items 每份原稿額外回傳 forbidden_terms 字串陣列；排除固定 NOTICE 後，依 FORBIDDEN_TERMS 清單順序列出找到的詞。這是原稿檢查結果。ReviewDraft 在 approve:true 時，用 edited_text（null 則用原稿）重算數值與禁止用語；失敗回 QueryError 且不寫入審核。approve:false 可保存待修正文字。錯誤文字為「有數值對不上場次資料，不能確認：…」或「含禁止用語，不能確認：…」。
+
+RejectDraft 原因不可空；成功回 request_id:null 的 Draft，status 為 Rejected。退回原因存於最後一筆 reviews.edited_text，approved:false；此筆代表退回原因而非替換原稿，畫面須排除此筆以顯示全文。退回狀態由新增 draft_rejections 表保存。Approved／Rejected 都不能再審核或退回。
+
+ListDrafts 與 GetDraft 必須帶 staff_id；以孩子授權檢查，越權回 QueryError「無存取權」。歷史正式摘要只呈現 Approved，全文取核准那筆 edited_text，null 則取原稿。
+
+退回草稿的完整 Draft 事件範例：
+
+```json
+{"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Rejected","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":"請重新核對引用場次","approved":false,"at_ms":1765400100000}],"forbidden_terms":[]}}
 ```

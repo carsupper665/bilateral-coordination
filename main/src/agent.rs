@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::fmt;
 
+pub const CHAT_MAX_TURNS: usize = 10;
 /// tool call 迴圈最多幾輪（超過回「查詢步驟過多」）。
 pub const MAX_TOOL_ROUNDS: usize = 7;
 /// 題數制場次的最低完成題數比例（完成題數小於設定題數的一半即標為異常）。
@@ -26,7 +27,7 @@ pub const SYSTEM_PROMPT: &str = "\
 2. 引用數值時須附單位、來源場次 ID 與完成題數；缺值（null）必須如實說明缺少該項資料，不可用 0 代替。\n\
 3. 不同遊戲設定（難度、局長、題數、整局時間、作答時間）的場次必須分開呈現，不可混算。\n\
 4. 若工具標出異常場次或資料限制，須清楚說明異常排除理由與限制。\n\
-5. 僅整理任務紀錄，不得寫出醫療診斷、療效或治癒宣稱；診斷與訓練調整由專業人員判斷。";
+5. 請使用純文字，不使用 markdown 標題、星號、連字號開頭清單或表格。僅整理任務紀錄，不得寫出醫療診斷、療效或治癒宣稱；診斷與訓練調整由專業人員判斷。";
 
 const METRIC_SPECS: [(&str, &str); 7] = [
     ("命中題數", "題"), ("首次選對", "題"), ("漏擊題數", "題"),
@@ -51,6 +52,7 @@ pub struct Fact {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentReply {
+    pub tools: Vec<String>,
     pub used_sessions: Vec<String>,
     pub text: Option<String>,
     pub facts: Vec<Fact>,
@@ -59,6 +61,13 @@ pub struct AgentReply {
     /// 最後一次 LLM 回覆的 model；還沒拿到回覆就出錯時為 null。
     pub model: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole { User, Assistant }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurn { pub role: ChatRole, pub text: String }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolError {
@@ -78,6 +87,7 @@ impl fmt::Display for ToolError {
 
 #[derive(Default, Debug, Clone)]
 pub struct ToolTrace {
+    pub tools: Vec<String>,
     pub used_sessions: Vec<String>,
     pub facts: Vec<Fact>,
     pub limits: Vec<String>,
@@ -104,7 +114,7 @@ impl ToolTrace {
 
     fn into_err(self, msg: impl Into<String>) -> AgentReply {
         AgentReply {
-            used_sessions: self.used_sessions, text: None,
+            tools: self.tools, used_sessions: self.used_sessions, text: None,
             facts: self.facts, limits: self.limits, error: Some(msg.into()), model: None,
         }
     }
@@ -219,9 +229,30 @@ pub async fn execute_tool(
     }
 }
 
+/// 本次查詢的工具只能存取指定孩子，包含以場次 ID 查詢的工具。
+pub async fn execute_user_tool(
+    pool: &SqlitePool, staff_id: &str, user_id: &str, name: &str, args: &Value, trace: &mut ToolTrace,
+) -> Result<Value, ToolError> {
+    if args.get("user_id").and_then(Value::as_str).is_some_and(|id| id != user_id) {
+        return Err(ToolError::AccessDenied);
+    }
+    if let Some(ids) = parse_opt_ids(args)? {
+        load_authorized_sessions(pool, staff_id, Some(user_id), &ids).await?;
+    }
+    execute_tool(pool, staff_id, name, args, trace).await
+}
+
 /// 核心內部查詢入口：檢查權限與有效資料後，執行最多 `MAX_TOOL_ROUNDS` 輪 tool call 對話。
 pub async fn ask(
     pool: &SqlitePool, llm: &LlmClient, staff_id: &str, user_id: &str, scope: Scope, question: &str,
+) -> AgentReply {
+    ask_with_history(pool, llm, staff_id, user_id, scope, question, &[]).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_with_history(
+    pool: &SqlitePool, llm: &LlmClient, staff_id: &str, user_id: &str,
+    scope: Scope, question: &str, history: &[ChatTurn],
 ) -> AgentReply {
     let mut trace = ToolTrace::default();
     if let Err(e) = ensure_user_grant(pool, staff_id, user_id).await {
@@ -237,6 +268,11 @@ pub async fn ask(
 
     let tool_defs = tools();
     let mut messages = initial_messages(user_id, &effective_scope, question);
+    let prior = history.iter().skip(history.len().saturating_sub(CHAT_MAX_TURNS)).map(|turn| match turn.role {
+        ChatRole::User => Message::User(turn.text.clone()),
+        ChatRole::Assistant => Message::Assistant { content: Some(turn.text.clone()), tool_calls: vec![] },
+    });
+    messages.splice(1..1, prior);
     let mut model = None;
     let fail = |trace: ToolTrace, msg: &str, model: &Option<String>| AgentReply { model: model.clone(), ..trace.into_err(msg) };
     for round in 0..=MAX_TOOL_ROUNDS {
@@ -251,7 +287,7 @@ pub async fn ask(
                 return fail(trace, "LLM 回應內容為空", &model);
             }
             return AgentReply {
-                used_sessions: trace.used_sessions, text: Some(text),
+                tools: trace.tools, used_sessions: trace.used_sessions, text: Some(text),
                 facts: trace.facts, limits: trace.limits, error: None, model,
             };
         }
@@ -260,7 +296,8 @@ pub async fn ask(
         }
         messages.push(Message::Assistant { content: reply.content, tool_calls: reply.tool_calls.clone() });
         for call in reply.tool_calls {
-            let content = match execute_tool(pool, staff_id, &call.name, &call.arguments, &mut trace).await {
+            trace.tools.push(call.name.clone());
+            let content = match execute_user_tool(pool, staff_id, user_id, &call.name, &call.arguments, &mut trace).await {
                 Ok(val) => val.to_string(),
                 Err(ToolError::AccessDenied) => return fail(trace, ERR_ACCESS_DENIED, &model),
                 Err(ToolError::Db(e)) => return fail(trace, &e, &model),
@@ -893,6 +930,35 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn ask_replay_denies_recorded_sessions_of_another_authorized_child() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        let c = cfg("K02", Difficulty::Basic, Format::Trials);
+        let trials: Vec<_> = (1..=10).map(|i| mk_trial("OTHER", i, Side::Left, true, true, Some(400))).collect();
+        save_custom(&db, &c, "OTHER", 5, SessionStatus::Completed, None, &trials).await;
+        assert!(store::has_grant(&db, "T01", "K01").await.unwrap());
+        assert!(store::has_grant(&db, "T01", "K02").await.unwrap());
+        let mut trace = ToolTrace::default();
+        assert!(execute_tool(&db, "T01", "get_metrics", &json!({"session_ids": ids}), &mut trace).await.is_ok());
+        let (client, requests) = replay_server(&["demo_1_response.json", "demo_2_response.json"]);
+        let reply = ask(&db, &client, "T01", "K02", Scope::Sessions(vec!["OTHER".into()]), DEMO_QUESTION).await;
+        assert_eq!(reply.error, None);
+        assert_eq!(reply.tools, ["get_metrics", "check_quality"]);
+        assert!(reply.facts.is_empty());
+        assert!(!reply.used_sessions.iter().any(|id| id.starts_with("S_DEMO_")));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let second: Value = serde_json::from_str(&requests[1]).unwrap();
+        let results: Vec<_> = second["messages"].as_array().unwrap().iter()
+            .filter(|m| m["role"] == "tool").collect();
+        assert_eq!(results.len(), 2);
+        for result in results {
+            let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(content["error"], "場次 S_DEMO_1 不屬於指定使用者");
+        }
+    }
+
+    #[tokio::test]
     async fn replayed_endless_tool_calls_stop_at_round_limit() {
         let db = memory_db().await;
         let ids = seed_demo(&db).await;
@@ -902,4 +968,57 @@ pub(crate) mod tests {
         assert_eq!(reply.model.as_deref(), Some("claude-code-main"));
         assert_eq!(requests.lock().unwrap().len(), MAX_TOOL_ROUNDS + 1);
     }
+    #[tokio::test]
+    async fn chat_replays_recording_and_keeps_only_last_ten_history_messages() {
+        let db = memory_db().await;
+        seed_demo(&db).await;
+        let (client, requests) = replay_server(&["demo_1_response.json", "demo_2_response.json"]);
+        let history: Vec<_> = (0..14).map(|i| ChatTurn {
+            role: if i % 2 == 0 { ChatRole::User } else { ChatRole::Assistant }, text: format!("先前訊息 {i}"),
+        }).collect();
+        let reply = ask_with_history(&db, &client, "T01", "K01", Scope::DateRange { from_ms: None, to_ms: None }, DEMO_QUESTION, &history).await;
+        let recorded: Value = serde_json::from_str(include_str!("../tests/fixtures/agent/demo_2_response.json")).unwrap();
+        assert_eq!(reply.error, None);
+        assert_eq!(reply.text.as_deref(), recorded["body"]["choices"][0]["message"]["content"].as_str());
+        assert_eq!(reply.tools, ["get_metrics", "check_quality"]);
+        assert_eq!(reply.used_sessions, ["S_DEMO_1", "S_DEMO_2"]);
+        let requests = requests.lock().unwrap();
+        let first: Value = serde_json::from_str(&requests[0]).unwrap();
+        let messages = first["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), CHAT_MAX_TURNS + 2);
+        assert_eq!(messages[0]["role"], "system");
+        for (message, turn) in messages[1..11].iter().zip(&history[4..]) {
+            assert_eq!(message["content"], turn.text);
+            assert_eq!(message["role"], serde_json::to_value(&turn.role).unwrap());
+        }
+        assert!(messages[11]["content"].as_str().unwrap().contains(DEMO_QUESTION));
+    }
+
+    #[tokio::test]
+    async fn chat_denies_missing_grant_before_contacting_llm() {
+        let db = memory_db().await;
+        let client = LlmClient::new("http://127.0.0.1:1", "unused", "", Duration::from_secs(1)).unwrap();
+        let reply = ask_with_history(&db, &client, "T02", "K01", Scope::DateRange { from_ms: None, to_ms: None }, DEMO_QUESTION, &[]).await;
+        assert_eq!(reply.error.as_deref(), Some(ERR_ACCESS_DENIED));
+        assert!(reply.tools.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scoped_tools_deny_another_child_even_when_staff_has_both_grants() {
+        let db = memory_db().await;
+        seed_demo(&db).await;
+        let c = cfg("K02", Difficulty::Basic, Format::Trials);
+        save_custom(&db, &c, "OTHER", 5, SessionStatus::Completed, None, &[]).await;
+        for (name, args) in [
+            ("query_sessions", json!({"user_id":"K02"})),
+            ("compare_history", json!({"user_id":"K02"})),
+            ("get_metrics", json!({"session_ids":["OTHER"]})),
+            ("check_quality", json!({"session_ids":["OTHER"]})),
+        ] {
+            let mut trace = ToolTrace::default();
+            assert!(execute_user_tool(&db, "T01", "K01", name, &args, &mut trace).await.is_err(), "{name}");
+            assert!(trace.used_sessions.is_empty());
+        }
+    }
+
 }

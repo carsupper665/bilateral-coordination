@@ -1,9 +1,13 @@
+import { markdownToPlainText } from "../shared.js";
+
 // AI 摘要頁：選範圍 → 提問 → 看草稿 → 修改 → 確認。數值、引用、限制都照核心回的資料顯示。
 const DIFFICULTY_LABELS = { Basic: "初階", Advanced: "進階" };
 const FORMAT_LABELS = { Trials: "題數制", Timed: "計時制" };
-const STATUS_LABELS = { Pending: "待審核", Approved: "已確認" };
-const DRAFT_REQUESTS = ["ReviewDraft", "ListDrafts", "GetDraft"];
+const STATUS_LABELS = { Pending: "待審核", Approved: "已確認", Rejected: "已退回" };
+const DRAFT_REQUESTS = ["ReviewDraft", "RejectDraft", "ListDrafts", "GetDraft"];
 const LLM_HINT = "（AI 服務有問題，遊戲與歷史查詢照常可用）";
+const TOOL_LABELS = { query_sessions: "查場次", get_metrics: "拿數值", check_quality: "查資料品質", compare_history: "跟歷史比" };
+const CHAT_MAX_TURNS = 10;
 const METER_FULL_SEC = 90;
 
 function el(tag, className = "", text = "") {
@@ -15,10 +19,10 @@ function el(tag, className = "", text = "") {
 
 const fmtTime = (ms) => new Date(ms).toLocaleString("zh-TW", { hour12: false });
 
-// 最新內容：最後一筆有修改的審核，沒有就是原稿。
+// 最新審核的文字；null 明確表示照原稿，退回原因不當成全文。
 function latestText(draft) {
-  const edited = draft.reviews.filter((r) => r.edited_text !== null);
-  return edited.length ? edited[edited.length - 1].edited_text : draft.text;
+  const reviews = draft.status === "Rejected" ? draft.reviews.slice(0, -1) : draft.reviews;
+  return reviews.at(-1)?.edited_text ?? draft.text;
 }
 
 export function initAi(app) {
@@ -40,6 +44,14 @@ export function initAi(app) {
   const approveBtn = $("ai-approve");
   const saveBtn = $("ai-save");
 
+  const chatList = $("ai-chat-list");
+  const chatInput = $("ai-chat-input");
+  const chatSend = $("ai-chat-send");
+  const rejectBtn = $("ai-reject");
+  let chatHistory = [];
+  let chatUserMessage = null;
+  let chatRequest = null;
+  let requestSequence = 0;
   let pendingRequest = null;
   let pendingTimer = null;
   let awaitingGranted = false;
@@ -67,7 +79,7 @@ export function initAi(app) {
   }
 
   function send(cmd) {
-    return app.sendCommand(cmd).catch((error) => showError(String(error)));
+    return app.sendCommand(cmd, cmd.type === "ListGrantedUsers" ? handleEvent : null).catch((error) => showError(String(error)));
   }
 
   function refreshGranted() {
@@ -79,18 +91,21 @@ export function initAi(app) {
       sessionsEmpty.textContent = "請先在右上角選目前登入者。";
       return;
     }
-    awaitingGranted = true;
-    send({ type: "ListGrantedUsers", staff_id: app.state.staffId });
+    if (app.state.page === "ai") {
+      awaitingGranted = true;
+      send({ type: "ListGrantedUsers", staff_id: app.state.staffId });
+    }
   }
 
   function loadUser() {
     const userId = userSel.value;
+    resetSelection();
     sessionsList.replaceChildren();
     if (!userId) return;
     sessionsEmpty.textContent = "讀取中…";
     awaitingSessions = true;
     send({ type: "QuerySessions", user_id: userId, from_ms: null, to_ms: null, difficulty: null, format: null });
-    send({ type: "ListDrafts", user_id: userId });
+    send({ type: "ListDrafts", user_id: userId, staff_id: app.state.staffId });
   }
 
   function renderSessions(items) {
@@ -123,7 +138,7 @@ export function initAi(app) {
     if (!app.state.staffId || !userId) return showError("請先選目前登入者與使用者代號。");
     if (!question.value.trim()) return showError("請輸入問題。");
     const ids = [...sessionsList.querySelectorAll("input:checked")].map((b) => b.value);
-    const requestId = `ai-${Date.now()}`;
+    const requestId = `ai-${Date.now()}-${++requestSequence}`;
     setPending(requestId);
     app.sendCommand({
       type: "GenerateDraft",
@@ -135,6 +150,7 @@ export function initAi(app) {
       to_ms: ids.length ? null : dayMs(toInput.value, true),
       question: question.value.trim(),
     }).catch((error) => {
+      if (pendingRequest !== requestId) return;
       setPending(null);
       showError(String(error));
     });
@@ -178,21 +194,25 @@ export function initAi(app) {
     }
     if (!limits.children.length) limits.appendChild(el("li", "small", "沒有資料限制。"));
 
-    const approved = draft.status === "Approved";
+    for (const term of draft.forbidden_terms) limits.appendChild(el("li", "error", `原稿含禁止用語：${term}`));
+    const approved = draft.status !== "Pending";
     textArea.readOnly = approved;
+    const blocked = draft.unverified_numbers.length || draft.forbidden_terms.length;
     approveBtn.disabled = approved;
+    $("ai-approve-reason").textContent = blocked ? "請改正後再確認，核心會再檢查最終文字。" : "";
+    rejectBtn.disabled = approved;
     saveBtn.disabled = approved;
     const last = draft.reviews[draft.reviews.length - 1];
     $("ai-status").textContent = `審核狀態：${STATUS_LABELS[draft.status]}${last ? `・最後審核 ${fmtTime(last.at_ms)}（${last.staff_id}）` : ""}`;
     $("ai-reviews").replaceChildren(...draft.reviews.map((r) => {
-      const what = r.approved ? "確認" : "修改";
+      const what = draft.status === "Rejected" && r === draft.reviews.at(-1) ? "退回原因" : r.approved ? "確認" : "修改";
       const li = el("li", "small", `${fmtTime(r.at_ms)}・${r.staff_id}・${what}${r.edited_text === null ? "（照原稿）" : ""}`);
       if (r.edited_text !== null) li.appendChild(el("span", "small", r.edited_text));
       return li;
     }));
     const edited = draft.reviews.some((r) => r.edited_text !== null);
     $("ai-original-box").hidden = !edited;
-    $("ai-original").textContent = draft.text;
+    $("ai-original").textContent = markdownToPlainText(draft.text);
   }
 
   function renderDrafts(items) {
@@ -211,41 +231,121 @@ export function initAi(app) {
   function review(approve) {
     if (!current) return;
     showError("");
+    $("ai-approve-reason").textContent = "";
     const text = textArea.value;
     if (!text.trim()) return showError("草稿內容不可為空。");
     const edited = text === current.text ? null : text;
-    send({ type: "ReviewDraft", draft_id: current.draft_id, staff_id: app.state.staffId, edited_text: edited, approve });
+    app.sendCommand({ type: "ReviewDraft", draft_id: current.draft_id, staff_id: app.state.staffId, edited_text: edited, approve })
+      .catch((error) => { $("ai-approve-reason").textContent = String(error); });
   }
 
+  function resetSelection() {
+    setPending(null);
+    chatRequest = null;
+    chatHistory = [];
+    chatList.replaceChildren();
+    chatInput.value = "";
+    chatSend.disabled = false;
+    $("ai-chat-pending").hidden = true;
+    resultEl.hidden = true;
+    current = null;
+    $("ai-reject-reason").value = "";
+    awaitingSessions = awaitingDetail = false;
+    renderDrafts([]);
+  }
+
+  function chatMessage(role, text, error = false) {
+    const li = el("li", "box stack");
+    li.append(el("strong", "small", role === "user" ? "你" : "AI"), el("p", error ? "error" : "ai-plain", role === "assistant" && !error ? markdownToPlainText(text) : text));
+    chatList.append(li);
+    li.scrollIntoView({ block: "nearest" });
+    return li;
+  }
+
+  function failChat(message) {
+    chatHistory.pop();
+    chatUserMessage?.append(el("span", "error", "沒有送出成功"));
+    finishChat();
+    chatMessage("assistant", message, true);
+  }
+
+  function finishChat() {
+    chatRequest = null;
+    chatSend.disabled = false;
+    $("ai-chat-pending").hidden = true;
+  }
+
+  function askAgent() {
+    const text = chatInput.value.trim();
+    if (chatRequest || !text) return;
+    if (!app.state.staffId || !userSel.value) return showError("請先選目前登入者與使用者代號。");
+    const id = `chat-${Date.now()}-${++requestSequence}`;
+    chatRequest = id;
+    chatSend.disabled = true;
+    $("ai-chat-pending").hidden = false;
+    chatUserMessage = chatMessage("user", text);
+    const history = chatHistory.slice(-CHAT_MAX_TURNS);
+    chatHistory.push({ role: "user", text });
+    chatInput.value = "";
+    app.sendCommand({ type: "AskAgent", request_id: id, staff_id: app.state.staffId, user_id: userSel.value, history, question: text })
+      .catch((error) => { if (chatRequest === id) { failChat(String(error)); } });
+  }
+
+  chatSend.addEventListener("click", askAgent);
+  chatInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); askAgent(); }
+  });
+  rejectBtn.addEventListener("click", () => {
+    const reason = $("ai-reject-reason").value.trim();
+    if (!reason) return showError("請填寫退回原因。");
+    if (current) send({ type: "RejectDraft", draft_id: current.draft_id, staff_id: app.state.staffId, reason });
+  });
   userSel.addEventListener("change", loadUser);
   generateBtn.addEventListener("click", generate);
   approveBtn.addEventListener("click", () => review(true));
   saveBtn.addEventListener("click", () => review(false));
 
   app.onStaffChange(() => {
-    resultEl.hidden = true;
-    current = null;
+    resetSelection();
+    awaitingGranted = false;
     showError("");
     refreshGranted();
   });
 
-  app.onCoreEvent((ev) => {
-    if (ev.type === "Users" && awaitingGranted) {
+  function handleEvent(ev) {
+    if (ev.type === "AgentAnswer" || ev.type === "AgentError") {
+      if (ev.request_id !== chatRequest) return;
+      if (ev.type === "AgentError") failChat(ev.message);
+      else {
+        finishChat();
+        chatHistory.push({ role: "assistant", text: ev.text });
+        const li = chatMessage("assistant", ev.text);
+        li.append(el("span", "small", `查了：${ev.tools.map((name) => TOOL_LABELS[name] ?? name).join("、") || "無"}`));
+        const sources = el("div", "row small", "引用場次：");
+        sources.append(...ev.used_sessions.map(sessionLink));
+        li.append(sources);
+      }
+      return;
+    }
+    if (ev.type === "Users" && awaitingGranted && ev.query?.type === "ListGrantedUsers") {
       awaitingGranted = false;
       userSel.replaceChildren(new Option("請選擇", ""), ...ev.user_ids.map((id) => new Option(id, id)));
       sessionsEmpty.textContent = ev.user_ids.length ? "請先選使用者。" : "目前登入者沒有可查詢的使用者。";
     } else if (ev.type === "Sessions" && awaitingSessions) {
+      if (ev.query?.user_id !== userSel.value) return;
       awaitingSessions = false;
       renderSessions(ev.items);
     } else if (ev.type === "Draft") {
+      if (ev.draft.user_id !== userSel.value) return;
       if (ev.request_id !== null && ev.request_id !== pendingRequest) return;
       if (ev.request_id !== null) setPending(null);
       renderDraft(ev.draft);
-      if (ev.draft.user_id === userSel.value) send({ type: "ListDrafts", user_id: ev.draft.user_id });
+      if (ev.draft.user_id === userSel.value) send({ type: "ListDrafts", user_id: ev.draft.user_id, staff_id: app.state.staffId });
     } else if (ev.type === "DraftError" && ev.request_id === pendingRequest) {
       setPending(null);
       showError(ev.error.includes("LLM") ? `${ev.error}${LLM_HINT}` : ev.error);
     } else if (ev.type === "Drafts") {
+      if (ev.query?.user_id !== userSel.value) return;
       renderDrafts(ev.items);
     } else if (ev.type === "SessionDetail" && awaitingDetail) {
       awaitingDetail = false;
@@ -257,9 +357,13 @@ export function initAi(app) {
       else if (ev.request === "QuerySessions") awaitingSessions = false;
       else if (ev.request === "GetSession") awaitingDetail = false;
       else if (!DRAFT_REQUESTS.includes(ev.request)) return;
-      if (app.state.page === "ai") showError(ev.error);
+      if (app.state.page === "ai") {
+        if (ev.request === "ReviewDraft") $("ai-approve-reason").textContent = ev.error;
+        else showError(ev.error);
+      }
     }
-  });
+  }
+  app.onCoreEvent(handleEvent);
 
   app.onPageChange((page) => {
     if (page === "ai" && !userSel.options.length) refreshGranted();

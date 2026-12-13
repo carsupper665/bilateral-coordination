@@ -44,6 +44,9 @@ const state = {
 };
 const STAFF_STORAGE_KEY = "bilateral.staff_id";
 
+// 核心查詢依送出順序處理；保留來源，分派無 request_id 的查詢回應。
+const queryQueue = [];
+const QUERY_EVENTS = { ListUsers: "Users", AddUser: "Users", ListGrantedUsers: "Users", QuerySessions: "Sessions", ListDrafts: "Drafts", ReviewDraft: "Draft", RejectDraft: "Draft", GetDraft: "Draft" };
 const coreListeners = [];
 const previewListeners = [];
 const pageListeners = [];
@@ -118,10 +121,17 @@ function goTo(page) {
   for (const fn of pageListeners) fn(page);
 }
 
-async function sendCommand(cmd) {
+async function sendCommand(cmd, receiver = null) {
   const invoke = window.__TAURI__?.core?.invoke;
   if (!invoke) throw new Error("Tauri 介面尚未就緒");
-  return invoke("send_command", { cmd });
+  const pending = { cmd, receiver, staffId: state.staffId };
+  if (QUERY_EVENTS[cmd.type]) queryQueue.push(pending);
+  try { return await invoke("send_command", { cmd }); }
+  catch (error) {
+    const index = queryQueue.indexOf(pending);
+    if (index >= 0) queryQueue.splice(index, 1);
+    throw error;
+  }
 }
 
 function handleCoreEvent(payload) {
@@ -145,6 +155,15 @@ function handleCoreEvent(payload) {
     state.pressed[payload.side] = Boolean(payload.pressed);
   }
   renderStatusBar();
+  const index = queryQueue.findIndex(({ cmd }) => payload.type === "QueryError"
+    ? cmd.type === payload.request
+    : QUERY_EVENTS[cmd.type] === payload.type && (payload.type !== "Draft" || payload.request_id === null));
+  if (index >= 0) {
+    const request = queryQueue.splice(index, 1)[0];
+    if (request.staffId !== state.staffId) return;
+    payload = { ...payload, query: request.cmd };
+    if (request.receiver) { request.receiver(payload); return; }
+  }
   for (const fn of coreListeners) fn(payload);
 }
 

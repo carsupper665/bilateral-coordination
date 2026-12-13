@@ -80,16 +80,9 @@ func (c *CodexAppServer) Complete(ctx context.Context, model providers.Model, re
 	return response, nil
 }
 
+var codexLoginMu sync.Mutex
+
 func (c *CodexAppServer) acquire(ctx context.Context, setup HarnessSetup) (*codexProcess, error) {
-	var login []byte
-	if setup.AuthFile != "" {
-		var err error
-		if login, err = ReadHarnessLogin(setup.AuthFile); err != nil {
-			return nil, err
-		}
-	}
-	digest := sha256.Sum256([]byte(setup.Executable + "\x00" + setup.Credential + "\x00" + string(login)))
-	key := hex.EncodeToString(digest[:])
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ctx.Err(); err != nil {
@@ -98,7 +91,30 @@ func (c *CodexAppServer) acquire(ctx context.Context, setup HarnessSetup) (*code
 	for existing, process := range c.processes {
 		if process.closed() || (process.active == 0 && time.Since(process.lastUsed) > codexAppServerIdle) {
 			process.stop()
+			<-process.exited
 			delete(c.processes, existing)
+		}
+	}
+	digest := sha256.Sum256([]byte(setup.Executable + "\x00" + setup.Credential + "\x00" + setup.AuthFile))
+	key := hex.EncodeToString(digest[:])
+	var login []byte
+	if setup.AuthFile != "" {
+		codexLoginMu.Lock()
+		var err error
+		login, err = ReadHarnessLogin(setup.AuthFile)
+		process := c.processes[key]
+		changed := process != nil && !bytes.Equal(login, process.login)
+		codexLoginMu.Unlock()
+		if changed {
+			process.stop()
+			<-process.exited
+			delete(c.processes, key)
+			codexLoginMu.Lock()
+			login, err = ReadHarnessLogin(setup.AuthFile)
+			codexLoginMu.Unlock()
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 	if process := c.processes[key]; process != nil {
@@ -116,6 +132,7 @@ func (c *CodexAppServer) acquire(ctx context.Context, setup HarnessSetup) (*code
 
 func (c *CodexAppServer) release(process *codexProcess) {
 	c.mu.Lock()
+	process.writeLogin()
 	process.active--
 	process.lastUsed = time.Now()
 	c.mu.Unlock()
@@ -134,7 +151,17 @@ type rpcMessage struct {
 	Error  *rpcError       `json:"error,omitempty"`
 }
 
+func (p *codexProcess) writeLogin() {
+	codexLoginMu.Lock()
+	defer codexLoginMu.Unlock()
+	if login := writeHarnessLogin(p.authFile, filepath.Join(p.home, "auth.json"), p.login); login != nil {
+		p.login = login
+	}
+}
+
 type codexProcess struct {
+	authFile string
+	login    []byte
 	home     string
 	stdin    io.WriteCloser
 	stop     context.CancelFunc
@@ -177,7 +204,7 @@ func startCodexProcess(ctx, base context.Context, setup HarnessSetup, login []by
 		return nil, ErrWebHarnessUnavailable
 	}
 	processContext, stop := context.WithCancel(base)
-	p := &codexProcess{home: home, stdin: stdin, stop: stop, exited: make(chan struct{}), pending: map[int64]chan rpcMessage{},
+	p := &codexProcess{authFile: setup.AuthFile, login: login, home: home, stdin: stdin, stop: stop, exited: make(chan struct{}), pending: map[int64]chan rpcMessage{},
 		threads: map[string]*codexThread{}, lastUsed: time.Now()}
 	command.Stdout = &rpcLineWriter{process: p}
 	command.Stderr = io.Discard
@@ -187,6 +214,7 @@ func startCodexProcess(ctx, base context.Context, setup HarnessSetup, login []by
 			err = ErrWebHarnessUnavailable
 		}
 		p.fail(err)
+		p.writeLogin()
 		os.RemoveAll(home)
 		close(p.exited)
 	}()

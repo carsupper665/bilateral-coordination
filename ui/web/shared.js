@@ -75,3 +75,15 @@ export function packetIntegrity(stats) {
   const denom = stats ? stats.frames + stats.missing_frames : 0;
   return denom > 0 ? `${((stats.frames / denom) * 100).toFixed(1)}%` : "—";
 }
+
+// 只轉換顯示文字，保存內容與審核編輯框沿用原文。
+export function markdownToPlainText(text) {
+  return text.split(/\r?\n/).filter((line) =>
+    !/^\s*-{3,}\s*$/.test(line) && !/^\s*\|\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(line)
+  ).map((line) => {
+    line = line.replace(/^\s*#+\s*/, "").replace(/^\s*\*\s+/, "")
+      .replace(/`([^`]+)`/g, "$1").replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/(?<![\w*])\*([^*]+)\*(?![\w*])/g, "$1");
+    return /^\s*\|/.test(line) ? line.replace(/^\s*\||\|\s*$/g, "").replace(/\|/g, "　").trim() : line;
+  }).join("\n");
+}

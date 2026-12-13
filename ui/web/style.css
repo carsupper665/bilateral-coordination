@@ -249,3 +249,33 @@ button:not(:disabled) { cursor: pointer; }
 @media (min-width: 1000px) {
   #lightball-guard-competition { min-height: calc(100vh - 2 * clamp(8px,2vw,22px) - 1px); }
 }
+
+#lightball-guard-competition .ai-plain { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* app 補充: T27 AI columns */
+@media (min-width: 1000px) {
+  #lightball-guard-competition [data-screen="ai"] { height: calc(100vh - 114px); min-height: 0; }
+  #lightball-guard-competition [data-screen="ai"] > .stack { height: 100%; grid-template-rows: auto auto minmax(0,1fr); }
+  #lightball-guard-competition [data-screen="ai"] .split { min-height: 0; height: 100%; align-items: stretch; }
+  #lightball-guard-competition [data-screen="ai"] .split > .stack:first-child { overflow-y: auto; align-content: start; }
+  #lightball-guard-competition [data-screen="ai"] .split > .box { min-height: 0; grid-template-rows: auto auto minmax(0,1fr) auto auto auto; }
+  #lightball-guard-competition #ai-chat-list { min-height: 0; overflow-y: auto; align-content: start; margin: 0; }
+  #lightball-guard-competition #ai-chat-input { resize: none; }
+}
+
+@media (min-width: 1000px) {
+  #lightball-guard-competition [data-screen="ai"]:not([hidden]) { flex: none; }
+}
+
+/* app 補充: T27 第 2 輪，依頂列實際高度分配剩餘空間 */
+@media (min-width: 1000px) {
+  #lightball-guard-competition:has([data-screen="ai"]:not([hidden])) { height: calc(100vh - 2 * clamp(8px,2vw,22px)); }
+  #lightball-guard-competition:has([data-screen="ai"]:not([hidden])) > .top { flex: 0 0 auto; }
+  #lightball-guard-competition [data-screen="ai"]:not([hidden]) { display: flex; flex-direction: column; flex: 1 1 0; height: auto; }
+  #lightball-guard-competition [data-screen="ai"] > .stack { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; height: auto; }
+  #lightball-guard-competition [data-screen="ai"] > .stack > :not(.split) { flex: 0 0 auto; }
+  #lightball-guard-competition [data-screen="ai"] .split { flex: 1 1 0; height: auto; }
+  #lightball-guard-competition [data-screen="ai"] .split > .box { display: flex; flex-direction: column; }
+  #lightball-guard-competition [data-screen="ai"] .split > .box > :not(#ai-chat-list) { flex: 0 0 auto; }
+  #lightball-guard-competition #ai-chat-list { flex: 1 1 0; }
+}

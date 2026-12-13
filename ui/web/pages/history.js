@@ -1,3 +1,5 @@
+import { markdownToPlainText } from "../shared.js";
+
 const DIFFICULTY_LABELS = { Basic: "初階", Advanced: "進階" };
 const FORMAT_LABELS = { Trials: "題數制", Timed: "計時制" };
 const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
@@ -48,6 +50,7 @@ export function initHistory(app) {
   const emptyEl = document.querySelector("#his-empty");
   const comparisonEl = document.querySelector("#his-comparison");
 
+  const summaries = document.querySelector("#his-summaries");
   let awaitingDetail = false;
   let pendingUser = "";
   let lastGroups = null;
@@ -68,6 +71,7 @@ export function initHistory(app) {
     }
     if (ids.includes(keep)) userSel.value = keep;
     applyPendingUser();
+    loadSummaries();
   }
 
   // 從結果頁按「看歷史」進來：選好那位使用者並直接查詢。
@@ -89,6 +93,7 @@ export function initHistory(app) {
     const to = dateToMs(toInput.value, true);
     if (!userSel.value) return showError("請先選擇使用者代號。");
     if (from !== null && to !== null && from > to) return showError("起日不能晚於迄日。");
+    loadSummaries();
     app.sendCommand({
       type: "QuerySessions",
       user_id: userSel.value,
@@ -106,6 +111,16 @@ export function initHistory(app) {
       }).catch((error) => showError(String(error)));
     }
   }
+
+  function loadSummaries() {
+    summaries.replaceChildren();
+    if (!userSel.value || !app.state.staffId) return;
+    app.sendCommand({ type: "ListDrafts", user_id: userSel.value, staff_id: app.state.staffId })
+      .catch((error) => showError(String(error)));
+  }
+
+  userSel.addEventListener("change", loadSummaries);
+  app.onStaffChange(() => { summaries.replaceChildren(); if (app.state.page === "history") loadSummaries(); });
 
   // 線條顏色與文字顏色都從頁面元素讀，不在 JS 寫死。
   function readColors() {
@@ -272,6 +287,16 @@ export function initHistory(app) {
   app.onCoreEvent((ev) => {
     if (ev.type === "Users") {
       fillUsers(ev.user_ids);
+    } else if (ev.type === "Drafts" && ev.query?.user_id === userSel.value) {
+      summaries.replaceChildren(el("h3", "", "已確認摘要"));
+      for (const draft of ev.items.filter((d) => d.status === "Approved")) {
+        const approved = draft.reviews.findLast((r) => r.approved);
+        const box = el("div", "box stack");
+        box.append(el("p", "small", new Date(draft.created_at_ms).toLocaleString("zh-TW")),
+          el("p", "small", `引用場次：${draft.used_sessions.join("、")}`),
+          el("p", "ai-plain", markdownToPlainText(approved?.edited_text ?? draft.text)));
+        summaries.append(box);
+      }
     } else if (ev.type === "Sessions") {
       renderSessions(ev.items);
     } else if (ev.type === "Comparable") {
@@ -292,5 +317,6 @@ export function initHistory(app) {
     pendingUser = app.state.historyUser;
     app.state.historyUser = "";
     applyPendingUser();
+    loadSummaries();
   });
 }
