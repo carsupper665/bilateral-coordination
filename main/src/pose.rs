@@ -107,13 +107,11 @@ impl PoseEngine {
 
     #[cfg(windows)]
     fn load_gpu(path: &Path) -> Result<tch::CModule, Box<dyn Error>> {
+        preload_torch()?;
         if !tch::Cuda::is_available() {
             return Err("CUDA 無法使用，請檢查顯示卡與 libtorch DLL 路徑".into());
         }
-        let model = std::env::var_os("POSE_TORCH_MODEL")
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| path.with_file_name("yolo11n-pose.torchscript"));
+        let model = torch_model_path(path, std::env::var_os("POSE_TORCH_MODEL"));
         let mut module = tch::CModule::load_on_device(model, tch::Device::Cuda(0))?;
         module.f_set_eval()?;
         Ok(module)
@@ -388,6 +386,48 @@ mod tests {
                 let (ux, uy) = unproject(rx, ry, w, h);
                 assert!((0.0..=w as f32).contains(&ux) && (0.0..=h as f32).contains(&uy));
             }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn preload_torch() -> Result<(), Box<dyn Error>> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(path: *const u16) -> *mut std::ffi::c_void;
+    }
+    let error = "找不到 libtorch（torch_cuda.dll 等），請在設定頁 DLL 路徑填 PyTorch 的 torch\\lib 資料夾";
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    unsafe {
+        // 保留載入的模組供後續 tch 使用；沿用外殼套用 DLL_PATHS 後的 PATH。
+        for dll in ["torch.dll", "torch_cpu.dll", "torch_cuda.dll", "c10_cuda.dll"] {
+            if LoadLibraryW(wide(std::ffi::OsStr::new(dll)).as_ptr()).is_null() {
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn torch_model_path(onnx: &Path, override_path: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    override_path.filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+        .unwrap_or_else(|| onnx.with_file_name("yolo11n-pose.torchscript"))
+}
+
+#[cfg(test)]
+mod portable_torch_tests {
+    use super::*;
+
+    #[test]
+    fn torch_model_follows_onnx_unless_overridden() {
+        for onnx in ["models/yolo11n-pose.onnx", "custom/model.onnx", "model.onnx", "中文 %/custom.onnx"] {
+            let onnx = Path::new(onnx);
+            let expected = onnx.with_file_name("yolo11n-pose.torchscript");
+            assert_eq!(torch_model_path(onnx, None), expected);
+            assert_eq!(torch_model_path(onnx, Some("".into())), expected);
+            assert_eq!(torch_model_path(onnx, Some("override/model.torchscript".into())), Path::new("override/model.torchscript"));
         }
     }
 }

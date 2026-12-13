@@ -56,7 +56,12 @@ fn main() {
             settings.apply()?;
             app.manage(settings);
             app.manage(shutdown.clone());
-            let config = Config::from_env();
+            let mut config = Config::from_env();
+            if config.database_url.is_empty() {
+                let directory = app.path().app_data_dir()?;
+                std::fs::create_dir_all(&directory).map_err(|e| format!("無法建立資料目錄：{e}"))?;
+                config.database_url = format!("sqlite://{}?mode=rwc", directory.join("app.sqlite").to_string_lossy().replace('%', "%25").replace('\\', "/"));
+            }
             let debug = config.debug;
             let Handle {
                 inputs,

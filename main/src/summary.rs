@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 pub const FORBIDDEN_TERMS: &[&str] = &["確診", "診斷為", "疾病", "治療", "療效", "治癒", "處方", "病症"];
-pub const DRAFT_FORMAT: &str = "請固定分為四段，每段用段名開頭：任務表現／可比變化／來源場次／待確認事項。只寫摘要內容，不要複述或引用任何整理規則（例如「不可用 0 代替」「依規則不自行計算」這類說明）。";
+pub const DRAFT_FORMAT: &str = "請固定分為四段，每段用段名開頭：任務表現／可比變化／來源場次／待確認事項。所有數字一律寫阿拉伯數字。只寫摘要內容，不要複述或引用任何整理規則（例如「不可用 0 代替」「依規則不自行計算」這類說明）。";
 pub const ERR_REJECTED: &str = "草稿已退回，不能再審核或退回";
 /// 草稿與畫面都要顯示的提醒。
 pub const NOTICE: &str = "草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷";
@@ -134,7 +134,7 @@ pub fn scope(session_ids: Option<Vec<String>>, from_ms: Option<i64>, to_ms: Opti
 }
 
 /// 文字裡查不到的數字（去重、照出現順序）。某個 fact 的值或完成題數，四捨五入到該數字的小數位數後相等，就算查得到。
-/// 黏在英數字或底線上的數字（場次 ID、`v2` 這類）不算。
+/// 前面黏在英數字或底線上的數字（場次 ID、`v2` 這類）不算。
 pub fn unverified_numbers(text: &str, facts: &[Fact]) -> Vec<String> {
     unverified_numbers_with(text, facts, &[])
 }
@@ -144,12 +144,50 @@ pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str
         '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
         '．' => '.', _ => c,
     }).collect();
+    let chars: Vec<char> = normalized.chars().collect();
+    let normalized: String = chars.iter().enumerate().filter(|(i, c)| {
+        !(**c == ',' && *i > 0 && chars[*i - 1].is_ascii_digit()
+            && chars.get(*i + 1..*i + 4).is_some_and(|s| s.iter().all(char::is_ascii_digit))
+            && !chars.get(*i + 4).is_some_and(char::is_ascii_digit))
+    }).map(|(_, c)| *c).collect();
+    let mut chars: Vec<char> = normalized.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if !chars[i].is_ascii_digit() { i += 1; continue; }
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
+        if chars.get(i).is_some_and(|c| matches!(c, ':' | '：')) && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+            let colon = i;
+            i += 1;
+            while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
+            let hour: String = chars[start..colon].iter().collect();
+            let minute: String = chars[start + hour.len() + 1..i].iter().collect();
+            if !start.checked_sub(1).is_some_and(|p| chars[p].is_ascii_alphanumeric() || chars[p] == '_')
+                && hour.len() <= 2 && hour.parse::<u8>().is_ok_and(|v| v <= 23)
+                && minute.len() == 2 && minute.parse::<u8>().is_ok_and(|v| v <= 59) {
+                chars[start..i].fill(' ');
+            }
+        }
+    }
+    let normalized: String = chars.into_iter().collect();
     let mut out = Vec::new();
     for clause in normalized.split(['，', '。', '；', '：', '、', '\n', ',', ';', ':']) {
         let chars: Vec<char> = clause.chars().collect();
         let mut i = 0;
         let mut previous_end = 0;
         while i < chars.len() {
+            if "一二三四五六七八九十".contains(chars[i]) {
+                let start = i;
+                while i < chars.len() && "一二三四五六七八九十".contains(chars[i]) { i += 1; }
+                let token: String = chars[start..i].iter().collect();
+                let valid = if token.contains('十') {
+                    let (a, b) = token.split_once('十').unwrap();
+                    a.chars().count() <= 1 && b.chars().count() <= 1 && !b.contains('十')
+                } else { token.chars().count() == 1 };
+                if valid && !start.checked_sub(1).is_some_and(|p| "上下這那同每第再又".contains(chars[p]))
+                    && chars.get(i).is_some_and(|c| "題次秒局場".contains(*c)) && !out.contains(&token) { out.push(token); }
+                continue;
+            }
             if !chars[i].is_ascii_digit() { i += 1; continue; }
             let start = i;
             while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
@@ -158,38 +196,50 @@ pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str
                 while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
             }
             let attached = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
-            if attached(start.checked_sub(1).and_then(|p| chars.get(p))) || attached(chars.get(i)) { continue; }
+            if attached(start.checked_sub(1).and_then(|p| chars.get(p))) { continue; }
             if chars.windows(10).enumerate().any(|(p, w)| p <= start && start < p + 10
                 && w[..4].iter().all(char::is_ascii_digit) && w[4] == '-'
                 && w[5..7].iter().all(char::is_ascii_digit) && w[7] == '-'
                 && w[8..].iter().all(char::is_ascii_digit)) { continue; }
             let prefix: String = chars[previous_end..start].iter().collect();
             previous_end = i;
+            if prefix.trim_end().ends_with('第') { continue; }
             let sign = start.checked_sub(1).filter(|p| *p == 0 || !chars[*p - 1].is_ascii_digit()).map(|p| chars[p]);
             let signed = matches!(sign, Some('-' | '−' | '－' | '+' | '＋'));
             let token: String = chars[if signed { start - 1 } else { start }..i].iter().collect();
             let decimals = token.split_once('.').map_or(0, |(_, d)| d.len());
             let Ok(magnitude) = chars[start..i].iter().collect::<String>().parse::<f64>() else { continue };
-            let negative = matches!(sign, Some('-' | '−' | '－')) || (!signed
-                && ["縮短", "減少", "下降", "降低", "退步"].iter().any(|w| clause.contains(w)));
+            let direction = [("縮短", -1.0), ("減少", -1.0), ("下降", -1.0), ("降低", -1.0), ("退步", -1.0),
+                ("延長", 1.0), ("增加", 1.0), ("上升", 1.0), ("提高", 1.0), ("進步", 1.0), ("多", 1.0), ("少", -1.0)]
+                .into_iter().find_map(|(word, sign)| prefix.rsplit_once(word).and_then(|(head, tail)| {
+                    if matches!(word, "多" | "少") && head.ends_with(['至', '最', '不', '很', '差']) { return None; }
+                    let tail = if word == "多" { tail.strip_prefix('出').unwrap_or(tail) } else { tail };
+                    tail.chars().all(|c| c.is_whitespace() || matches!(c, '了' | '約')).then_some((word, sign))
+                }));
+            let negative = matches!(sign, Some('-' | '−' | '－')) || (!signed && direction.is_some_and(|(_, sign)| sign == -1.0));
+            let allowed = |f: &&Fact| signed || f.name.contains("變化") == direction.is_some();
+            let value = |f: &Fact| f.value.map(|v| {
+                if !signed && direction.is_some_and(|(word, _)| matches!(word, "進步" | "退步")) && f.unit == "ms" { -v }
+                else { v }
+            });
             let number = if negative { -magnitude } else { magnitude };
             let mut labels: Vec<(usize, usize, Vec<f64>)> = Vec::new();
             for f in facts {
                 let name = f.name.split('（').next().unwrap_or(&f.name);
                 for label in [f.name.as_str(), name, name.trim_end_matches("變化"), name.trim_end_matches("題數")] {
                     if let Some(pos) = prefix.rfind(label) {
-                        labels.push((pos + label.len(), label.len(), f.value.into_iter().collect()));
+                        labels.push((pos + label.len(), label.len(), if allowed(&f) || (!signed && direction.is_none() && label.contains("變化")) { value(f).into_iter().collect() } else { vec![] }));
                     }
                 }
             }
             if let Some(pos) = prefix.rfind("完成題數") {
-                labels.push((pos + "完成題數".len(), "完成題數".len(), facts.iter().map(|f| f64::from(f.questions)).collect()));
+                labels.push((pos + "完成題數".len(), "完成題數".len(), if direction.is_none() { facts.iter().map(|f| f64::from(f.questions)).collect() } else { vec![] }));
             }
             for (value, keywords) in extra {
                 for label in *keywords {
                     if let Some(pos) = prefix.rfind(label) {
                         if *label != "每局" || prefix[pos + label.len()..].chars().all(char::is_whitespace) {
-                            labels.push((pos + label.len(), label.len(), vec![*value]));
+                            labels.push((pos + label.len(), label.len(), if direction.is_none() { vec![*value] } else { vec![] }));
                         }
                     }
                 }
@@ -206,8 +256,9 @@ pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str
             let candidates: Vec<f64> = if let Some(best) = best {
                 labels.into_iter().filter(|(end, len, _)| (*end, *len) == best).flat_map(|(_, _, v)| v).collect()
             } else {
-                facts.iter().flat_map(|f| f.value.into_iter().chain([f64::from(f.questions)]))
-                    .chain(extra.iter().map(|(v, _)| *v)).collect()
+                facts.iter().filter(allowed).flat_map(|f| value(f).into_iter()
+                    .chain((direction.is_none() && !f.name.contains("變化")).then_some(f64::from(f.questions))))
+                    .chain(extra.iter().filter(|_| direction.is_none()).map(|(v, _)| *v)).collect()
             };
             let scale = 10f64.powi(decimals as i32);
             if !candidates.iter().any(|v| ((v * scale).round() / scale - number).abs() < 1e-9) && !out.contains(&token) {
@@ -583,7 +634,9 @@ mod tests {
 
     #[test]
     fn signed_facts_and_unsigned_magnitudes_match() {
-        let facts = [fact(Some(-470.95), 8), fact(Some(-1.0), 8), fact(Some(754.5), 8)];
+        let facts = [Fact { name: "右側反應時間變化".into(), ..fact(Some(-470.95), 8) },
+            Fact { name: "左側命中變化".into(), ..fact(Some(-1.0), 8) },
+            Fact { name: "左側反應時間變化".into(), ..fact(Some(754.5), 8) }];
         for text in ["變化 −470.95 ms", "變化 －1 題", "縮短 470.95 ms", "變化 +754.5 ms",
             "變化 -470.95 ms", "變化 ＋754.5 ms"] {
             assert!(unverified_numbers(text, &facts).is_empty(), "{text}");
@@ -591,6 +644,72 @@ mod tests {
         assert_eq!(unverified_numbers("+470.95、＋1、−754.5、－754.5、-754.5", &facts),
             ["+470.95", "＋1", "−754.5", "－754.5", "-754.5"]);
         assert_eq!(unverified_numbers_with("每局 -10 題", &[], &[(10.0, TRIALS_KEYWORDS)]), ["-10"]);
+    }
+
+    #[test]
+    fn direction_scope_thousands_units_and_chinese_numbers() {
+        let facts: Vec<Fact> = [("命中題數", 8.0), ("命中題數", 9.0), ("命中題數變化（較 S1）", 1.0),
+            ("右側反應時間", 1000.0), ("右側反應時間", 529.05), ("右側反應時間變化", -470.95),
+            ("左側反應時間", 400.0), ("左側反應時間", 1154.5), ("左側反應時間變化", 754.5)]
+            .into_iter().map(|(name, value)| Fact { name: name.into(), ..fact(Some(value), 10) }).collect();
+        let extra = [(10.0, TRIALS_KEYWORDS), (6000.0, ANSWER_KEYWORDS), (30000.0, DURATION_KEYWORDS), (2.0, VERSION_KEYWORDS)];
+        for (text, expected) in [
+            ("命中題數增加 9 題", "9"), ("命中增加 8 題", "8"),
+            ("左側反應時間延長 1154.5 ms", "1154.5"), ("右側反應時間 999ms", "999"),
+            ("命中十二題", "十二"), ("命中題數 9 題及 12 題", "12"),
+            ("命中九十九次", "九十九"), ("命中一題", "一"), ("命中題數 1 題", "1"),
+        ] {
+            assert_eq!(unverified_numbers_with(text, &facts, &extra), [expected], "{text}");
+        }
+        for text in ["右側反應時間由 1000 ms 縮短為 529.05 ms", "右側反應時間縮短 470.95 ms 且命中題數 9 題",
+            "整局時間 30,000 ms", "命中題數增加 1 題", "左側反應時間延長 754.5 ms",
+            "命中題數增加了約 1 題", "右側反應時間 529.05ms", "S1 T02", "每局平均 9 題"] {
+            assert!(unverified_numbers_with(text, &facts, &extra).is_empty(), "{text}");
+        }
+        assert!(DRAFT_FORMAT.contains("所有數字一律寫阿拉伯數字"));
+    }
+
+    #[test]
+    fn third_round_direction_labels_and_non_quantities() {
+        let facts: Vec<Fact> = [("命中題數", 9.0, "題"), ("命中題數變化", 1.0, "題"),
+            ("右側反應時間", 529.05, "ms"), ("右側反應時間變化", -470.95, "ms"),
+            ("左側反應時間變化", 754.5, "ms")].into_iter().map(|(name, v, unit)|
+                Fact { name: name.into(), unit: unit.into(), ..fact(Some(v), 10) }).collect();
+        let extra = [(10.0, TRIALS_KEYWORDS), (30000.0, DURATION_KEYWORDS)];
+        for text in ["命中題數 9 題及右側 529.05 ms", "表現十分穩定", "與上一次相比，命中題數增加 1 題",
+            "這一次命中 9 題", "第一局命中題數 9 題", "命中題數比上次多 1 題", "較 S1 多 1 題",
+            "命中題數變化 1 題", "右側反應時間進步 470.95 ms",
+            "左側反應時間退步 754.5 ms", "10:30 開始", "10：30 開始", "第 2 局", "第2次",
+            "下一場", "那一次", "同一局", "每一次", "再一次", "又一次"] {
+            assert!(unverified_numbers_with(text, &facts, &extra).is_empty(), "{text}");
+        }
+        for (text, expected) in [("命中題數增加 10 題", vec!["10"]), ("整局時間 30,0000 ms", vec!["30", "0000"]),
+            ("右側反應時間變化 470.95 ms", vec!["470.95"]),
+            ("命中十二題", vec!["十二"]), ("命中少 1 題", vec!["1"]), ("右側反應時間退步 470.95 ms", vec!["470.95"])] {
+            assert_eq!(unverified_numbers_with(text, &facts, &extra), expected, "{text}");
+        }
+        let counts = [Fact { name: "命中題數變化".into(), ..fact(Some(1.0), 10) }];
+        assert!(unverified_numbers("命中題數進步 1 題", &counts).is_empty());
+        assert_eq!(unverified_numbers("命中題數退步 1 題", &counts), ["1"]);
+    }
+
+    #[test]
+    fn sixth_round_times_direction_modifiers_and_unlabeled_counts() {
+        let facts: Vec<Fact> = [("命中題數", 8.0), ("命中題數", 9.0), ("完成題數", 10.0),
+            ("命中題數變化", 1.0), ("左側反應時間", 400.0), ("右側反應時間變化", -470.95)]
+            .into_iter().map(|(name, value)| Fact { name: name.into(), ..fact(Some(value), 10) }).collect();
+        let extra = [(10.0, TRIALS_KEYWORDS)];
+        for text in ["命中題數至少 8 題", "命中題數最多 9 題", "命中題數差不多 9 題",
+            "左側反應時間最少 400 ms", "命中題數多出 1 題", "少了 470.95 ms", "10:30 開始",
+            "0：00 開始", "23:59 開始", "命中題數很少 8 題", "命中題數不少 9 題"] {
+            assert!(unverified_numbers_with(text, &facts, &extra).is_empty(), "{text}");
+        }
+        for (text, expected) in [("S1：12 題，S2：9 題", vec!["12"]), ("S1:12 題", vec!["12"]),
+            ("9:99", vec!["99"]), ("增加 10 題", vec!["10"]), ("完成題數增加 10 題", vec!["10"]),
+            ("_1:12", vec!["12"]), ("24:30", vec!["24", "30"]), ("024:30", vec!["024", "30"]),
+            ("10:3", vec!["3"]), ("10:030", vec!["030"])] {
+            assert_eq!(unverified_numbers_with(text, &facts, &extra), expected, "{text}");
+        }
     }
 
     #[tokio::test]
