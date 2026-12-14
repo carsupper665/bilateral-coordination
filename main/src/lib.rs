@@ -1630,7 +1630,7 @@ mod tests {
         let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
         for (idx, (name, expected_q, has_kps)) in [
             ("full_body.jpg", PoseQuality::Valid, true),
-            ("occluded.jpg", PoseQuality::LowConfidence, true),
+            ("occluded.jpg", PoseQuality::Valid, true),
             ("empty.jpg", PoseQuality::NoPerson, false),
         ]
         .into_iter()

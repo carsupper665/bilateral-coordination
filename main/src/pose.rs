@@ -10,7 +10,7 @@ const KEYPOINT_CONF: f32 = 0.5;
 const MODEL_SIZE: u32 = 640;
 const PAD_VALUE: f32 = 114.0 / 255.0;
 const CANDIDATES: usize = 8400;
-const LOWER_BODY: RangeInclusive<usize> = 11..=16;
+const UPPER_BODY: RangeInclusive<usize> = 5..=6;
 
 #[cfg(all(test, windows))]
 const WARMUP: usize = 5;
@@ -214,7 +214,7 @@ impl PoseEngine {
                 );
                 [x, y, data[(b + 2) * CANDIDATES + best_col]]
             });
-            let low = kps[LOWER_BODY]
+            let low = kps[UPPER_BODY]
                 .iter()
                 .any(|kp| !kp[2].is_finite() || kp[2] < KEYPOINT_CONF);
             let q = if low {
@@ -302,8 +302,12 @@ mod tests {
         let occ = engine.infer(&read("occluded.jpg")).unwrap();
         assert_eq!(
             (occ.quality, occ.keypoints.is_some()),
-            (PoseQuality::LowConfidence, true)
+            (PoseQuality::Valid, true)
         );
+
+        let no_shoulders = engine.infer(&read("no_shoulders.jpg")).unwrap();
+        println!("no_shoulders.jpg quality: {:?}", no_shoulders.quality);
+        assert!(matches!(no_shoulders.quality, PoseQuality::LowConfidence | PoseQuality::NoPerson));
 
         let empty = engine.infer(&read("empty.jpg")).unwrap();
         assert_eq!((empty.width, empty.height), (640, 480));
