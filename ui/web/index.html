@@ -14,7 +14,7 @@
         <button type="button" data-nav="home" aria-current="page">首頁</button>
         <button type="button" data-nav="device">設備檢查</button>
         <button type="button" data-nav="calibration">校正</button>
-        <button type="button" data-nav="game">遊戲</button>
+        <button type="button" data-nav="manual">遊玩手冊</button>
         <button type="button" data-nav="pro">專業檢視</button>
         <button type="button" data-nav="history">歷史</button>
         <button type="button" data-nav="ai">AI 摘要</button>
@@ -34,24 +34,27 @@
       <div class="stack">
         <div>
           <h1>開始練習</h1>
-          <p class="small">請設定匿名代號與「光球守護」練習參數，完成後進入設備檢查。</p>
+          <p class="small">選擇光球守護的初階、進階，或挑戰連續落球的無限模式。</p>
         </div>
         <label class="field-label" for="home-user-id">
           匿名使用者代號（請勿輸入真實姓名）
           <input id="home-user-id" type="text" autocomplete="off" placeholder="例如：K01">
         </label>
         <div class="stack">
-          <h3>選擇難度</h3>
-          <div class="pairs">
+          <h3>選擇遊戲模式</h3>
+          <div class="metric-grid">
             <button type="button" class="action tile" data-difficulty="Basic" aria-pressed="false">
               初階<span>最近的殭屍有亮色外框，距離差明顯</span>
             </button>
             <button type="button" class="action tile" data-difficulty="Advanced" aria-pressed="false">
               進階<span>自己比較兩隻殭屍的距離</span>
             </button>
+            <button type="button" class="action tile" data-difficulty="Infinite" aria-pressed="false">
+              無限模式<span>左右光球接連落下，漏接 5 顆結算</span>
+            </button>
           </div>
         </div>
-        <div class="stack">
+        <div class="stack" id="home-format-options">
           <h3>選擇局長</h3>
           <div class="pairs">
             <button type="button" class="action tile" data-format="Trials" aria-pressed="false">
@@ -63,8 +66,8 @@
           </div>
         </div>
         <label class="field-label" id="home-answer-wrap" for="home-answer-sec" hidden>
-          進階作答秒數（1～15 秒，預設 4 秒）
-          <input id="home-answer-sec" type="number" min="1" max="15" step="1" value="4">
+          進階作答秒數（2～15 秒，預設 4 秒）
+          <input id="home-answer-sec" type="number" min="2" max="15" step="1" value="4">
         </label>
         <p id="home-error" class="error" hidden></p>
         <div class="row">
@@ -148,14 +151,14 @@
           <div class="row">
             <button type="button" id="dev-tare-btn" class="action">歸零</button>
             <button type="button" id="dev-go-cal" class="action">進入校正</button>
-            <button type="button" id="dev-start-game" class="action primary" disabled>開始遊戲</button>
+            <button type="button" id="dev-start-game" class="action primary" disabled>開始光球守護</button>
           </div>
           <p id="dev-tare-msg" class="small"></p>
         </div>
 
         <figure class="camera-feed">
           <figcaption id="dev-cam-caption">攝影機狀態：等待畫面</figcaption>
-          <p id="dev-framing-hint" class="small" hidden>下半身不在畫面內，請把鏡頭拉遠或放低，讓全身入鏡</p>
+          <p id="dev-framing-hint" class="small" hidden>請面向鏡頭，讓左右肩膀和髖部都入鏡，並把鏡頭擺穩。</p>
           <div id="dev-cam-idle" class="idle">尚未收到攝影機預覽畫面</div>
           <div id="dev-cam-stage" class="camera-stage" hidden>
             <img id="dev-cam-photo" class="camera-photo" alt="攝影機即時預覽">
@@ -215,6 +218,36 @@
         </div>
       </div>
     </section>
+    <section class="screen" data-screen="manual" hidden>
+      <div class="stack">
+        <h2>遊玩手冊</h2>
+        <div class="box stack">
+          <h3>開始前</h3>
+          <p>在首頁選擇使用者代號和模式，再到設備檢查確認踏板連線。完成歸零與四路校正後，左右試踩各一次。</p>
+        </div>
+        <div class="pairs">
+          <div class="box stack">
+            <h3>初階與進階</h3>
+            <p>找出較靠近的殭屍，踩住同側踏板約 0.3 秒。初階有提示，進階靠畫面位置判斷。</p>
+            <p class="small">可選 10 題或 30 秒。</p>
+          </div>
+          <div class="box stack">
+            <h3>無限模式</h3>
+            <p>光球進入金色區時，踩住同側踏板約 0.3 秒，接到後放開。每顆 100 分，漏接 5 顆結算。</p>
+            <p class="small">也可按「結束」提早結算。</p>
+          </div>
+        </div>
+        <div class="box stack">
+          <h3>查看成績</h3>
+          <p>在「歷史」選擇代號並查詢，點選一局查看分數和最高連擊，或匯出踏板量測 CSV。</p>
+        </div>
+        <div class="row">
+          <button type="button" id="manual-home" class="action primary">回首頁選模式</button>
+          <button type="button" id="manual-return" class="action" hidden>回到目前遊戲</button>
+        </div>
+      </div>
+    </section>
+
     <section class="screen" data-screen="game" hidden>
       <div class="stack">
         <div class="row spread">
@@ -224,6 +257,7 @@
             <button type="button" id="game-resume-btn" class="action" disabled>繼續</button>
             <button type="button" id="game-end-btn" class="action" disabled>結束</button>
             <button type="button" id="game-pro-btn" class="action">專業檢視</button>
+            <button type="button" class="action music-button" data-game-music aria-pressed="true">背景音樂</button>
           </div>
         </div>
 
@@ -236,7 +270,7 @@
         </div>
 
         <div class="garden stack">
-          <p class="sky">把最近的殭屍送回入口</p>
+          <p class="sky">踩住 0.3 秒，把最近的殭屍送回入口</p>
           <div class="sides">
             <span class="side-label"><img src="assets/foot-left.svg" class="side-icon" alt="">左腳</span>
             <span class="side-label"><img src="assets/foot-right.svg" class="side-icon" alt="">右腳</span>
@@ -278,6 +312,42 @@
       </dialog>
     </section>
 
+    <section class="screen" data-screen="rhythm" hidden>
+      <div class="stack rhythm-layout">
+        <div class="row spread">
+          <h2>光球節奏・無限模式</h2>
+          <div class="row">
+            <button type="button" id="rhythm-equipment" class="action">設備檢查</button>
+            <button type="button" id="rhythm-start" class="action primary">開始無限模式</button>
+            <button type="button" class="action music-button" data-game-music aria-pressed="true">背景音樂</button>
+            <button type="button" id="rhythm-pause" class="action" hidden>暫停</button>
+            <button type="button" id="rhythm-resume" class="action primary" hidden>繼續</button>
+            <button type="button" id="rhythm-end" class="action" hidden>結束</button>
+            <button type="button" id="rhythm-retry" class="action primary" hidden>重試儲存</button>
+          </div>
+        </div>
+        <p class="small">光球剛進金色區就踩住同側約 0.3 秒，接住後放開。漏接 5 顆結算。</p>
+        <div class="rhythm-stats" role="group" aria-label="節奏模式計分">
+          <div><span>已玩</span><strong id="rhythm-time">0:00</strong></div>
+          <div><span>得分</span><strong id="rhythm-score">0</strong></div>
+          <div><span>接住</span><strong id="rhythm-hits">0</strong></div>
+          <div><span>漏接</span><strong id="rhythm-misses">0 / 5</strong></div>
+          <div><span>連擊</span><strong id="rhythm-streak">0</strong></div>
+        </div>
+        <div class="rhythm-board" role="group" aria-label="光球下落區">
+          <div class="rhythm-lane" id="rhythm-left">
+            <div class="rhythm-hit-band" aria-hidden="true"></div>
+            <div class="rhythm-receptor"><img src="assets/foot-left.svg" alt="">左腳</div>
+          </div>
+          <div class="rhythm-lane" id="rhythm-right">
+            <div class="rhythm-hit-band" aria-hidden="true"></div>
+            <div class="rhythm-receptor"><img src="assets/foot-right.svg" alt="">右腳</div>
+          </div>
+        </div>
+        <p id="rhythm-feedback" class="rhythm-feedback" role="status">踏板連線並校正後即可開始</p>
+      </div>
+    </section>
+
     <section class="screen" data-screen="pro" hidden>
       <div class="stack">
         <div class="row spread">
@@ -317,7 +387,7 @@
           <div class="stack">
             <figure class="camera-feed">
               <figcaption id="pro-cam-caption">攝影機狀態：等待畫面</figcaption>
-          <p id="pro-framing-hint" class="small" hidden>下半身不在畫面內，請把鏡頭拉遠或放低，讓全身入鏡</p>
+          <p id="pro-framing-hint" class="small" hidden>請面向鏡頭，讓左右肩膀和髖部都入鏡，並把鏡頭擺穩。</p>
               <div id="pro-cam-idle" class="idle">尚未收到攝影機預覽畫面</div>
               <div id="pro-cam-stage" class="camera-stage" hidden>
                 <img id="pro-cam-photo" class="camera-photo" alt="攝影機即時預覽">
@@ -357,6 +427,7 @@
               <option value="">全部</option>
               <option value="Basic">初階</option>
               <option value="Advanced">進階</option>
+              <option value="Infinite">無限模式</option>
             </select>
           </label>
           <label class="field-label" for="his-format">
@@ -365,6 +436,7 @@
               <option value="">全部</option>
               <option value="Trials">題數制（10 題）</option>
               <option value="Timed">計時制（30 秒）</option>
+              <option value="Endless">無限</option>
             </select>
           </label>
           <button type="button" id="his-query" class="action primary">查詢</button>
@@ -376,7 +448,8 @@
               <th>日期時間</th>
               <th>難度</th>
               <th>局長</th>
-              <th>得分（命中）</th>
+              <th>得分</th>
+              <th>最高連擊</th>
               <th>首次選對</th>
               <th>漏擊</th>
               <th>狀態</th>
@@ -477,22 +550,25 @@
     <section class="screen" data-screen="leaderboard" hidden>
       <div class="stack">
         <div class="row spread">
-          <h2>排行榜</h2>
+          <h2 id="lb-title">排行榜</h2>
           <button type="button" id="lb-back" class="action">回到結果</button>
         </div>
-        <div class="pairs">
+        <div class="row" role="group" aria-label="排行榜模式">
           <button type="button" class="action tile" data-lb-difficulty="Basic" aria-pressed="true">初階</button>
           <button type="button" class="action tile" data-lb-difficulty="Advanced" aria-pressed="false">進階</button>
+          <button type="button" class="action tile" data-lb-difficulty="Infinite" aria-pressed="false">無限模式</button>
         </div>
-        <div class="pairs">
-          <button type="button" class="action tile" data-lb-format="Trials" aria-pressed="true">10 題</button>
-          <button type="button" class="action tile" data-lb-format="Timed" aria-pressed="false">30 秒</button>
+        <div id="lb-guardian-settings" class="stack">
+          <div class="pairs">
+            <button type="button" class="action tile" data-lb-format="Trials" aria-pressed="true">10 題</button>
+            <button type="button" class="action tile" data-lb-format="Timed" aria-pressed="false">30 秒</button>
+          </div>
+          <label class="field-label" for="lb-answer">
+            作答秒數（1～15 秒）
+            <input id="lb-answer" type="number" min="1" max="15" step="1" value="6">
+          </label>
         </div>
-        <label class="field-label" for="lb-answer">
-          作答秒數（1～15 秒）
-          <input id="lb-answer" type="number" min="1" max="15" step="1" value="6">
-        </label>
-        <p class="small">每位代號只列相同設定下最好的一場完整場次；提前結束的場次不列入。</p>
+        <p id="lb-rules" class="small"></p>
         <p id="lb-error" class="error" hidden></p>
         <div id="lb-podium" class="podium" hidden></div>
         <ul id="lb-list" class="list"></ul>
@@ -510,17 +586,18 @@
         </div>
 
         <div class="metric-grid">
-          <div class="metric sun"><span>本局得分（命中）</span><strong id="res-hits">0</strong></div>
-          <div class="metric"><span>首次選對</span><strong id="res-first-try">0</strong></div>
-          <div class="metric"><span>漏擊題數</span><strong id="res-misses">0</strong></div>
+          <div class="metric sun"><span id="res-score-label">本局得分（命中）</span><strong id="res-hits">0</strong></div>
+          <div class="metric" data-guardian-only><span>首次選對</span><strong id="res-first-try">0</strong></div>
+          <div class="metric" data-rhythm-only hidden><span>接住光球</span><strong id="res-rhythm-hits">0</strong></div>
+          <div class="metric"><span id="res-misses-label">漏擊題數</span><strong id="res-misses">0</strong></div>
           <div class="metric"><span>左側命中</span><strong id="res-left-hits">0</strong></div>
           <div class="metric"><span>右側命中</span><strong id="res-right-hits">0</strong></div>
-          <div class="metric"><span>最長連對</span><strong id="res-best-streak">0</strong></div>
-          <div class="metric"><span>左側平均反應</span><strong id="res-rt-left">—</strong></div>
-          <div class="metric"><span>右側平均反應</span><strong id="res-rt-right">—</strong></div>
+          <div class="metric"><span>最高連擊</span><strong id="res-best-streak">0</strong></div>
+          <div class="metric" data-guardian-only><span>左側平均反應</span><strong id="res-rt-left">—</strong></div>
+          <div class="metric" data-guardian-only><span>右側平均反應</span><strong id="res-rt-right">—</strong></div>
         </div>
 
-        <div class="stack">
+        <div class="stack" data-guardian-only>
           <div class="row spread">
             <h3>本局徽章</h3>
             <span id="res-badge-hint" class="small"></span>
@@ -528,12 +605,12 @@
           <div class="pairs" id="res-badges"></div>
         </div>
 
-        <div class="box stack">
+        <div class="box stack" data-guardian-only>
           <h3>跟自己過去最佳比較</h3>
           <p id="res-best-text" class="small">—</p>
         </div>
 
-        <div class="stack">
+        <div class="stack" data-guardian-only>
           <div class="row spread">
             <h3>下一個目標徽章</h3>
             <span id="res-goal-hint" class="small"></span>
@@ -541,7 +618,7 @@
           <div class="pairs" id="res-goal-badges"></div>
         </div>
 
-        <div class="box stack">
+        <div class="box stack" data-guardian-only>
           <h3>逐題明細</h3>
           <table class="pose-table">
             <thead>
@@ -565,9 +642,7 @@
           <button type="button" id="res-play-again" class="action primary">再玩一局</button>
           <button type="button" id="res-go-home" class="action">回首頁</button>
           <button type="button" id="res-go-history" class="action">看歷史</button>
-        </div>
-        <div class="row">
-          <span class="small">陪同者操作：</span>
+          <button type="button" id="res-save-recording" class="action">匯出量測資料（CSV）</button>
           <button type="button" id="res-go-leaderboard" class="action">查看排行榜</button>
         </div>
       </div>

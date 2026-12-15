@@ -4,10 +4,11 @@ use serde::{Deserialize, Serialize};
 // 實機試踩後依實測調整
 const PRESS_RATIO: f64 = 0.65;
 const RELEASE_RATIO: f64 = 0.55;
-const HOLD_MS: u32 = 100;
-const MIN_TOTAL_KG: f64 = 5.0;
-// 同一側兩筆可用資料最多隔多久仍算連續；超過就重新計時。
-const MAX_GAP_MS: u32 = 60;
+const PRESS_HOLD_MS: u32 = 300;
+const RELEASE_HOLD_MS: u32 = 100;
+const MIN_TOTAL_KG: f64 = 0.6;
+// HX711 可能以約 10 SPS 更新，USB 封包在兩次取樣間會重複時間戳。
+const MAX_GAP_MS: u32 = 150;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
@@ -28,10 +29,10 @@ impl SideState {
             self.since = None;
         }
         self.last_t_ms = t_ms;
-        let active = if self.pressed {
-            ratio <= RELEASE_RATIO
+        let (active, hold_ms) = if self.pressed {
+            (ratio <= RELEASE_RATIO, RELEASE_HOLD_MS)
         } else {
-            ratio >= PRESS_RATIO
+            (ratio >= PRESS_RATIO, PRESS_HOLD_MS)
         };
         if !active {
             self.since = None;
@@ -42,7 +43,7 @@ impl SideState {
             self.since = Some(t_ms);
             return None;
         }
-        if elapsed >= HOLD_MS {
+        if elapsed >= hold_ms {
             self.pressed = !self.pressed;
             self.since = None;
             return Some((side, self.pressed, t_ms));
@@ -152,113 +153,72 @@ mod tests {
     #[test]
     fn tolerates_gaps_up_to_max_gap_and_restarts_after() {
         let mut ok = Trigger::default();
-        assert_eq!(
-            feed_raw(&mut ok, &[(0, 0.7), (60, 0.7), (100, 0.7)]),
-            vec![(Side::Left, true, 100)]
-        );
+        let steps = [(0, 0.7), (150, 0.7), (300, 0.7)];
+        assert_eq!(feed_raw(&mut ok, &steps), vec![(Side::Left, true, 300)]);
+
         let mut gap = Trigger::default();
-        assert!(feed_raw(&mut gap, &[(0, 0.7), (40, 0.7), (101, 0.7), (160, 0.7)]).is_empty());
-        assert_eq!(
-            feed_raw(&mut gap, &[(201, 0.7)]),
-            vec![(Side::Left, true, 201)]
-        );
-        // 放開也一樣要連續
-        assert!(feed_raw(&mut gap, &[(220, 0.5), (300, 0.5)]).is_empty());
-        assert_eq!(
-            feed_raw(&mut gap, &[(350, 0.5), (400, 0.5)]),
-            vec![(Side::Left, false, 400)]
-        );
+        assert!(feed_raw(&mut gap, &steps[..2]).is_empty());
+        assert!(feed_raw(&mut gap, &[(301, 0.7), (451, 0.7), (600, 0.7)]).is_empty());
+        assert_eq!(feed_raw(&mut gap, &[(601, 0.7)]), vec![(Side::Left, true, 601)]);
+
+        assert!(feed_raw(&mut gap, &[(700, 0.5), (851, 0.5), (940, 0.5)]).is_empty());
+        assert_eq!(feed_raw(&mut gap, &[(951, 0.5)]), vec![(Side::Left, false, 951)]);
     }
 
     #[test]
-    fn single_sustained_and_brief_presses() {
-        let mut t = Trigger::default();
-        assert_eq!(
-            feed(
-                &mut t,
-                &[
-                    (0, 0.7, 60.0),
-                    (99, 0.7, 60.0),
-                    (100, 0.7, 60.0),
-                    (200, 0.5, 60.0),
-                    (299, 0.5, 60.0),
-                    (300, 0.5, 60.0)
-                ]
-            ),
-            vec![(Side::Left, true, 100), (Side::Left, false, 300)]
-        );
-        let mut long = Trigger::default();
-        let steps: Vec<_> = (0..=3000).step_by(20).map(|ms| (ms, 0.8, 60.0)).collect();
-        assert_eq!(feed(&mut long, &steps), vec![(Side::Left, true, 100)]);
-
-        let mut spike = Trigger::default();
-        assert_eq!(
-            feed(
-                &mut spike,
-                &[
-                    (0, 0.7, 60.0),
-                    (90, 0.7, 60.0),
-                    (100, 0.6, 60.0),
-                    (200, 0.7, 60.0),
-                    (300, 0.7, 60.0),
-                    (400, 0.5, 60.0),
-                    (450, 0.5, 60.0),
-                    (480, 0.8, 60.0),
-                    (600, 0.8, 60.0),
-                ]
-            ),
-            vec![(Side::Left, true, 300)]
-        );
+    fn accepts_hx711_cadence_without_counting_duplicate_frames_as_time() {
+        let mut trigger = Trigger::default();
+        let repeated: Vec<_> = (0..=3).flat_map(|i| [(i * 89, 0.75); 7]).collect();
+        assert!(feed_raw(&mut trigger, &repeated).is_empty());
+        assert_eq!(feed_raw(&mut trigger, &[(356, 0.75)]), vec![(Side::Left, true, 356)]);
+        assert!(feed_raw(&mut trigger, &[(445, 0.5), (445, 0.5), (534, 0.5)]).is_empty());
+        assert_eq!(feed_raw(&mut trigger, &[(623, 0.5)]), vec![(Side::Left, false, 623)]);
     }
 
     #[test]
-    fn alternating_low_weight_and_wraparound() {
-        let mut t = Trigger::default();
-        assert_eq!(
-            feed(
-                &mut t,
-                &[
-                    (0, 0.7, 60.0),
-                    (100, 0.7, 60.0),
-                    (200, 0.5, 60.0),
-                    (300, 0.5, 60.0),
-                    (400, 0.3, 60.0),
-                    (500, 0.3, 60.0),
-                    (600, 0.5, 60.0),
-                    (700, 0.5, 60.0)
-                ]
-            ),
-            vec![
-                (Side::Left, true, 100),
-                (Side::Left, false, 300),
-                (Side::Right, true, 501),
-                (Side::Right, false, 701)
-            ]
-        );
-        assert_eq!(
-            feed(
-                &mut t,
-                &[
-                    (800, 0.8, 4.9),
-                    (950, 0.8, 4.9),
-                    (1000, 0.8, 60.0),
-                    (1100, 0.8, 60.0),
-                    (1120, 0.8, 4.9)
-                ]
-            ),
-            vec![(Side::Left, true, 1100), (Side::Left, false, 1120)]
-        );
-        assert_eq!(
-            feed_raw(
-                &mut t,
-                &[
-                    (u32::MAX - 50, 0.7),
-                    (u32::MAX - 10, 0.7),
-                    (30, 0.7),
-                    (50, 0.7)
-                ]
-            ),
-            vec![(Side::Left, true, 50)]
-        );
+    fn requires_continuous_weight_and_ratio_and_releases_without_a_long_hold() {
+        let mut trigger = Trigger::default();
+        assert!(feed(&mut trigger, &[
+            (0, 1.0, 0.59), (1_600, 1.0, 0.6), (1_899, 1.0, 0.6),
+        ]).is_empty());
+        assert!(feed(&mut trigger, &[(1_900, 0.5, 0.6)]).is_empty());
+        assert!(feed(&mut trigger, &[(2_300, 1.0, 0.6), (2_599, 1.0, 0.6)]).is_empty());
+        assert_eq!(feed(&mut trigger, &[(2_600, 1.0, 0.6), (2_620, 1.0, 0.59)]), vec![
+            (Side::Left, true, 2_600), (Side::Left, false, 2_620),
+        ]);
+
+        let mut short_spike = Trigger::default();
+        assert!(feed(&mut short_spike, &[
+            (0, 0.8, 0.0), (100, 0.8, 20.0), (220, 0.8, 0.0),
+        ]).is_empty());
+    }
+
+    #[test]
+    fn starts_at_300ms_and_releases_at_100ms() {
+        let mut trigger = Trigger::default();
+        let samples = [(0, 0.8), (90, 0.8), (180, 0.8), (270, 0.8), (299, 0.8)];
+        assert!(feed_raw(&mut trigger, &samples).is_empty());
+        assert_eq!(feed_raw(&mut trigger, &[(300, 0.8)]), vec![(Side::Left, true, 300)]);
+        assert!(feed_raw(&mut trigger, &[(400, 0.5), (499, 0.5)]).is_empty());
+        assert_eq!(feed_raw(&mut trigger, &[(500, 0.5)]), vec![(Side::Left, false, 500)]);
+    }
+
+    #[test]
+    fn alternates_sides_and_handles_clock_wraparound() {
+        let mut trigger = Trigger::default();
+        assert_eq!(feed(&mut trigger, &[
+            (0, 0.7, 60.0), (600, 0.7, 60.0),
+            (700, 0.5, 60.0), (800, 0.5, 60.0),
+            (900, 0.3, 60.0), (1_500, 0.3, 60.0),
+            (1_600, 0.5, 60.0), (1_700, 0.5, 60.0),
+        ]), vec![
+            (Side::Left, true, 300), (Side::Left, false, 800),
+            (Side::Right, true, 1_201), (Side::Right, false, 1_701),
+        ]);
+
+        let mut wrap = Trigger::default();
+        let start = u32::MAX - 400;
+        let steps: Vec<_> = (0..=6).map(|i| (start.wrapping_add(i * 100), 0.7)).collect();
+        assert_eq!(feed_raw(&mut wrap, &steps), vec![(Side::Left, true, start.wrapping_add(300))]);
     }
 }

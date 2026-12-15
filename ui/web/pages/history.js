@@ -1,7 +1,7 @@
 import { markdownToPlainText } from "../shared.js";
 
-const DIFFICULTY_LABELS = { Basic: "初階", Advanced: "進階" };
-const FORMAT_LABELS = { Trials: "題數制", Timed: "計時制" };
+const DIFFICULTY_LABELS = { Basic: "初階", Advanced: "進階", Infinite: "無限模式" };
+const FORMAT_LABELS = { Trials: "題數制", Timed: "計時制", Endless: "無限" };
 const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
 const QUERY_REQUESTS = ["QuerySessions", "GetSession", "CompareSessions", "ListUsers"];
 const CHART_W = 560;
@@ -25,6 +25,7 @@ function el(tag, className = "", text = "") {
 }
 
 function settingsText(res) {
+  if (res.format === "Endless") return "遊玩 " + Number((res.duration_ms / 1000).toFixed(1)) + " 秒";
   const answer = Number((res.answer_ms / 1000).toFixed(1));
   const length = res.format === "Trials" ? `${res.trials} 題` : `${Math.round(res.duration_ms / 1000)} 秒`;
   return `${length}・作答 ${answer} 秒`;
@@ -102,7 +103,7 @@ export function initHistory(app) {
       difficulty: diffSel.value || null,
       format: formatSel.value || null,
     }).catch((error) => showError(String(error)));
-    if (diffSel.value && formatSel.value) {
+    if (diffSel.value && formatSel.value && diffSel.value !== "Infinite" && formatSel.value !== "Endless") {
       app.sendCommand({
         type: "CompareSessions",
         user_id: userSel.value,
@@ -252,8 +253,9 @@ export function initHistory(app) {
         new Date(r.started_at_ms).toLocaleString("zh-TW", { hour12: false }),
         DIFFICULTY_LABELS[r.difficulty] ?? r.difficulty,
         FORMAT_LABELS[r.format] ?? r.format,
-        String(r.hits),
-        String(r.first_try),
+        String(r.score ?? r.hits),
+        String(r.best_streak),
+        r.format === "Endless" ? "—" : String(r.first_try),
         String(r.misses),
         r.status === "Completed" ? "完成" : "中止",
         SOURCE_LABELS[r.source] ?? r.source,
@@ -262,7 +264,7 @@ export function initHistory(app) {
       cells.forEach((text, col) => {
         const td = document.createElement("td");
         td.textContent = text;
-        if (col === 6 && r.status !== "Completed") td.setAttribute("data-low", "");
+        if (col === 7 && r.status !== "Completed") td.setAttribute("data-low", "");
         tr.appendChild(td);
       });
       const open = () => {
@@ -299,7 +301,7 @@ export function initHistory(app) {
       }
     } else if (ev.type === "Sessions") {
       renderSessions(ev.items);
-    } else if (ev.type === "Comparable") {
+    } else if (ev.type === "Comparable" && diffSel.value !== "Infinite" && formatSel.value !== "Endless") {
       renderComparison(ev.groups);
     } else if (ev.type === "SessionDetail" && awaitingDetail) {
       awaitingDetail = false;
@@ -316,6 +318,12 @@ export function initHistory(app) {
     app.sendCommand({ type: "ListUsers" }).catch(() => {});
     pendingUser = app.state.historyUser;
     app.state.historyUser = "";
+    if (pendingUser && app.state.lastSessionResult?.format === "Endless") {
+      diffSel.value = "Infinite";
+      formatSel.value = "Endless";
+      fromInput.value = "";
+      toInput.value = "";
+    }
     applyPendingUser();
     loadSummaries();
   });

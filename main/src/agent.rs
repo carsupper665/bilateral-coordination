@@ -659,7 +659,7 @@ pub(crate) mod tests {
         res.started_at_ms = started;
         res.source = Source::Simulated;
         res.calibration_version = Some(2);
-        store::save_session(db, &res, trials).await.unwrap();
+        store::save_session(db, &res, trials, None).await.unwrap();
         res
     }
 

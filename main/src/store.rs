@@ -18,7 +18,7 @@ const GOAL_BADGES: [&str; 3] = [GARDEN_ROOKIE, "SharpGuard", "SideCaptain"];
 const SESSION_COLUMNS: &str = "session_id, user_id, started_at_ms, source, calibration_version,
     difficulty, format, trials, duration_ms, answer_ms, status, abort_reason, questions, hits,
     first_try, misses, left_hits, right_hits, best_streak, rt_left_ms, rt_left_n, rt_right_ms,
-    rt_right_n, badges";
+    rt_right_n, badges, score";
 
 pub(crate) async fn connect(url: &str, debug: bool) -> Result<SqlitePool, Error> {
     let options = if !url.is_empty() {
@@ -143,11 +143,12 @@ pub(crate) async fn save_session(
     db: &SqlitePool,
     result: &SessionResult,
     trials: &[TrialResult],
+    recording_csv: Option<&str>,
 ) -> Result<(), Error> {
     let mut tx = db.begin().await?;
     sqlx::query(&format!(
         "INSERT INTO sessions ({SESSION_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)"
+            $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)"
     ))
     .bind(&result.session_id).bind(&result.user_id).bind(result.started_at_ms)
     .bind(format!("{:?}", result.source))
@@ -160,6 +161,7 @@ pub(crate) async fn save_session(
     .bind(result.left_hits).bind(result.right_hits).bind(result.best_streak)
     .bind(result.rt_left_ms).bind(result.rt_left_n).bind(result.rt_right_ms).bind(result.rt_right_n)
     .bind(result.badges.join(","))
+    .bind(result.score)
     .execute(&mut *tx)
     .await?;
     for trial in trials {
@@ -178,8 +180,23 @@ pub(crate) async fn save_session(
         .execute(&mut *tx)
         .await?;
     }
+    if let Some(csv) = recording_csv {
+        sqlx::query("UPDATE sessions SET recording_csv = $1 WHERE session_id = $2")
+            .bind(csv)
+            .bind(&result.session_id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
+}
+
+pub(crate) async fn get_session_recording(db: &SqlitePool, id: &str) -> Result<Option<String>, Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT recording_csv FROM sessions WHERE session_id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .flatten())
 }
 
 fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionResult, Error> {
@@ -192,8 +209,8 @@ fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionResult, Erro
     Ok(SessionResult {
         session_id: row.try_get("session_id")?,
         user_id: row.try_get("user_id")?,
-        difficulty: parse_enum(&row.try_get::<String, _>("difficulty")?, &[Difficulty::Basic, Difficulty::Advanced])?,
-        format: parse_enum(&row.try_get::<String, _>("format")?, &[Format::Trials, Format::Timed])?,
+        difficulty: parse_enum(&row.try_get::<String, _>("difficulty")?, &[Difficulty::Basic, Difficulty::Advanced, Difficulty::Infinite])?,
+        format: parse_enum(&row.try_get::<String, _>("format")?, &[Format::Trials, Format::Timed, Format::Endless])?,
         trials: optional("trials")?,
         duration_ms: optional("duration_ms")?,
         answer_ms: number("answer_ms")?,
@@ -209,6 +226,7 @@ fn session_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SessionResult, Erro
         left_hits: number("left_hits")?,
         right_hits: number("right_hits")?,
         best_streak: number("best_streak")?,
+        score: optional("score")?,
         rt_left_ms: row.try_get("rt_left_ms")?,
         rt_left_n: number("rt_left_n")?,
         rt_right_ms: row.try_get("rt_right_ms")?,
@@ -256,6 +274,9 @@ pub(crate) async fn get_session(
         .await?
         .ok_or("找不到這個場次")?;
     let result = session_from_row(&row)?;
+    if result.format == Format::Endless {
+        return Ok((result, Vec::new()));
+    }
     let rows = sqlx::query("SELECT * FROM trials WHERE session_id = $1 ORDER BY trial_index")
         .bind(session_id)
         .fetch_all(db)
@@ -367,14 +388,23 @@ pub struct StaffMember {
 }
 
 /// 成績最好的排法：先比命中，再比首次選對；兩項都相同並列同名次（1、1、3），並列依開始時間舊到新。
-pub(crate) fn rank_sessions(mut items: Vec<SessionResult>) -> Vec<(u32, SessionResult)> {
+pub(crate) fn rank_sessions(items: Vec<SessionResult>) -> Vec<(u32, SessionResult)> {
+    rank_by(items, |item| (item.hits, item.first_try))
+}
+
+fn rank_by(
+    mut items: Vec<SessionResult>,
+    score: fn(&SessionResult) -> (u32, u32),
+) -> Vec<(u32, SessionResult)> {
     items.sort_by(|a, b| {
-        (b.hits, b.first_try, a.started_at_ms).cmp(&(a.hits, a.first_try, b.started_at_ms))
+        score(b).cmp(&score(a))
+            .then(a.started_at_ms.cmp(&b.started_at_ms))
+            .then(a.session_id.cmp(&b.session_id))
     });
     let mut ranked: Vec<(u32, SessionResult)> = Vec::with_capacity(items.len());
     for (index, item) in items.into_iter().enumerate() {
         let rank = match ranked.last() {
-            Some((rank, last)) if (last.hits, last.first_try) == (item.hits, item.first_try) => *rank,
+            Some((rank, last)) if score(last) == score(&item) => *rank,
             _ => index as u32 + 1,
         };
         ranked.push((rank, item));
@@ -453,13 +483,27 @@ pub(crate) async fn leaderboard(
     db: &SqlitePool,
     settings: (Difficulty, Format, Option<u32>, Option<u32>, u32),
 ) -> Result<Vec<LeaderboardEntry>, Error> {
+    let (items, score): (Vec<SessionResult>, fn(&SessionResult) -> (u32, u32)) =
+        if settings.0 == Difficulty::Infinite && settings.1 == Format::Endless {
+            let rows = sqlx::query(&format!(
+                "SELECT {SESSION_COLUMNS} FROM sessions
+                 WHERE difficulty = 'Infinite' AND format = 'Endless'
+                   AND score IS NOT NULL AND (status = 'Completed' OR abort_reason = 'Manual')"
+            ))
+            .fetch_all(db).await?;
+            (rows.iter().map(session_from_row).collect::<Result<_, _>>()?,
+             |item| (item.score.unwrap_or_default(), item.best_streak))
+        } else {
+            (completed_with_settings(db, None, settings).await?, |item| (item.hits, item.first_try))
+        };
+
     let mut seen = std::collections::HashSet::new();
-    let bests = rank_sessions(completed_with_settings(db, None, settings).await?)
+    let bests = rank_by(items, score)
         .into_iter()
         .filter(|(_, item)| seen.insert(item.user_id.clone()))
         .map(|(_, item)| item)
         .collect();
-    Ok(rank_sessions(bests)
+    Ok(rank_by(bests, score)
         .into_iter()
         .map(|(rank, result)| LeaderboardEntry { rank, user_id: result.user_id.clone(), result })
         .collect())
@@ -662,7 +706,7 @@ mod tests {
     async fn save(db: &SqlitePool, cfg: &GameConfig, id: &str, started_at_ms: i64) -> SessionResult {
         let trials = sample_trials(id);
         let result = session(cfg, id, started_at_ms, &trials);
-        save_session(db, &result, &trials).await.unwrap();
+        save_session(db, &result, &trials, None).await.unwrap();
         result
     }
 
@@ -674,7 +718,7 @@ mod tests {
         let trials = sample_trials("S1");
         let mut result = session(&cfg, "S1", 1_700_000_000_000, &trials);
         result.badges.insert(0, GARDEN_ROOKIE.into());
-        save_session(&db, &result, &trials).await.unwrap();
+        save_session(&db, &result, &trials, None).await.unwrap();
         let (read, read_trials) = get_session(&db, "S1").await.unwrap();
         assert_eq!(read, result);
         assert_eq!(read_trials, trials);
@@ -690,7 +734,7 @@ mod tests {
         let trials = sample_trials("S1")[..2].to_vec();
         let mut result = summarize("S1".into(), &cfg, SessionStatus::Aborted, Some("Manual".into()), &trials);
         result.started_at_ms = 5;
-        save_session(&db, &result, &trials).await.unwrap();
+        save_session(&db, &result, &trials, None).await.unwrap();
         let (read, read_trials) = get_session(&db, "S1").await.unwrap();
         assert_eq!((read.status, read.abort_reason.as_deref(), read.questions), (SessionStatus::Aborted, Some("Manual"), 2));
         assert_eq!(read.duration_ms, Some(30_000));
@@ -785,14 +829,14 @@ mod tests {
         let mut trials = sample_trials("S1");
         trials[3].trial_index = 1;
         let result = session(&cfg, "S1", 1, &trials);
-        assert!(save_session(&db, &result, &trials).await.is_err());
+        assert!(save_session(&db, &result, &trials, None).await.is_err());
         assert!(get_session(&db, "S1").await.is_err());
         assert!(query_sessions(&db, "K01", None, None, None, None).await.unwrap().is_empty());
         let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM trials").fetch_one(&db).await.unwrap();
         assert_eq!(count, 0);
         // 沒有這位使用者時整場也寫不進去。
         let orphan = session(&config(Difficulty::Basic, Format::Trials, "K77"), "S2", 1, &[]);
-        assert!(save_session(&db, &orphan, &[]).await.is_err());
+        assert!(save_session(&db, &orphan, &[], None).await.is_err());
     }
 
     #[tokio::test]
@@ -836,7 +880,7 @@ mod tests {
         let trials = scored_trials(id, hits, first_try);
         let mut result = summarize(id.into(), cfg, status, (status == SessionStatus::Aborted).then(|| "Manual".into()), &trials);
         result.started_at_ms = started_at_ms;
-        save_session(db, &result, &trials).await.unwrap();
+        save_session(db, &result, &trials, None).await.unwrap();
         result
     }
 
@@ -944,6 +988,51 @@ mod tests {
         // 同分同首次選對：取開始時間較早的一場。
         save_scored(&db, &cfg, "b-later", 8, (6, 5), done).await;
         assert_eq!(personal_best(&db, "c").await.unwrap().unwrap().session_id, "b");
+    }
+
+    #[tokio::test]
+    async fn infinite_board_ranks_one_round_per_user_by_score_then_combo() {
+        let db = memory().await;
+        for id in ["A", "B", "C", "D", "E"] {
+            add_user(&db, id).await.unwrap();
+        }
+        for (id, user, elapsed, hits, streak, reason) in [
+            ("R1", "A", 9000, 6, 2, None),
+            ("R2", "A", 8000, 4, 4, None),
+            ("R3", "B", 6000, 6, 4, Some("Manual")),
+            ("R4", "C", 7500, 5, 5, None),
+            ("R5", "D", 7700, 5, 5, None),
+            ("R6", "E", 10000, 10, 10, Some("AppClosed")),
+        ] {
+            let record = crate::rhythm_record::RhythmRecording {
+                id: id.into(),
+                user_id: user.into(),
+                started_at_ms: i64::from(elapsed),
+                source: Source::Simulated,
+                calibration_version: 1,
+                samples: crate::recording::SessionRecording::new(tokio::time::Instant::now()),
+                finished: None,
+            };
+            let score = record.summarize(crate::RhythmSummary {
+                elapsed_ms: elapsed,
+                left_hits: hits,
+                right_hits: 0,
+                misses: if reason.is_some() { 1 } else { 5 },
+                best_streak: streak,
+                closed: reason == Some("AppClosed"),
+            }).unwrap();
+            save_session(&db, &score, &[], None).await.unwrap();
+        }
+        let board = leaderboard(&db, (Difficulty::Infinite, Format::Endless, None, None, 0))
+            .await.unwrap();
+        let order: Vec<_> = board.iter().map(|entry| {
+            (entry.rank, entry.user_id.as_str(), entry.result.score, entry.result.best_streak)
+        }).collect();
+        assert_eq!(order, [(1, "B", Some(600), 4), (2, "A", Some(600), 2),
+                           (3, "C", Some(500), 5), (3, "D", Some(500), 5)]);
+        let basic = leaderboard(&db, (Difficulty::Basic, Format::Trials, Some(10), None, 6000))
+            .await.unwrap();
+        assert!(basic.is_empty());
     }
 
     #[tokio::test]

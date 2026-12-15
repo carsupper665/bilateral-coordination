@@ -1,7 +1,7 @@
 use image::imageops::{self, FilterType};
 use ort::{environment::Environment, session::Session, value::TensorRef};
 use serde::{Deserialize, Serialize};
-use std::{error::Error, ops::RangeInclusive, path::Path, sync::Mutex, time::Instant};
+use std::{error::Error, path::Path, sync::Mutex, time::Instant};
 
 // 實機試拍後依實測調整
 const PERSON_CONF: f32 = 0.5;
@@ -10,16 +10,16 @@ const KEYPOINT_CONF: f32 = 0.5;
 const MODEL_SIZE: u32 = 640;
 const PAD_VALUE: f32 = 114.0 / 255.0;
 const CANDIDATES: usize = 8400;
-const LOWER_BODY: RangeInclusive<usize> = 11..=16;
+const TORSO: [usize; 4] = [5, 6, 11, 12];
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "torch"))]
 const WARMUP: usize = 5;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "torch"))]
 const SAMPLES: usize = 30;
 // 原圖座標的歐氏距離；FP32 不同後端容許最多 5 px、信心值差 0.05。
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "torch"))]
 const MAX_DISTANCE_PX: f32 = 5.0;
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, feature = "torch"))]
 const MAX_CONFIDENCE_ERROR: f32 = 0.05;
 
 
@@ -31,6 +31,13 @@ pub enum PoseQuality {
     NoPerson,
     LowConfidence,
     Valid,
+    UpperBody,
+}
+
+impl PoseQuality {
+    pub(crate) fn is_trackable(self) -> bool {
+        matches!(self, Self::Valid | Self::UpperBody)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,9 +51,9 @@ pub(crate) struct PoseResult {
 
 pub(crate) struct PoseEngine {
     session: Option<Session>,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "torch"))]
     gpu: Option<tch::CModule>,
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "torch"))]
     model_path: std::path::PathBuf,
     pub(crate) provider: String,
     pub(crate) fallback_reason: Option<String>,
@@ -59,7 +66,7 @@ impl PoseEngine {
     }
 
     fn try_load(path: &Path, cpu_only: bool) -> Result<Self, Box<dyn Error>> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "torch"))]
         let (gpu, fallback_reason) = if cpu_only {
             (None, None)
         } else {
@@ -71,9 +78,11 @@ impl PoseEngine {
         // 保留 T19 的非 Windows 原有錯誤字串契約；此平台不載入任何 GPU 後端。
         #[cfg(not(windows))]
         let fallback_reason = (!cpu_only).then(|| "TensorRT 載入失敗：此平台不支援 TensorRT".to_owned());
-        #[cfg(windows)]
+        #[cfg(all(windows, not(feature = "torch")))]
+        let fallback_reason = (!cpu_only).then(|| "此版本使用 CPU 姿態推論".to_owned());
+        #[cfg(all(windows, feature = "torch"))]
         let use_gpu = gpu.is_some();
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, feature = "torch")))]
         let use_gpu = false;
         Ok(Self {
             session: if use_gpu { None } else {
@@ -82,9 +91,9 @@ impl PoseEngine {
                     None => format!("CPU 載入失敗：{error}"),
                 })?)
             },
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "torch"))]
             gpu,
-            #[cfg(windows)]
+            #[cfg(all(windows, feature = "torch"))]
             model_path: path.to_owned(),
             provider: if use_gpu { "tch" } else { "CPU" }.into(),
             fallback_reason,
@@ -105,7 +114,7 @@ impl PoseEngine {
             .commit_from_file(path)?)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "torch"))]
     fn load_gpu(path: &Path) -> Result<tch::CModule, Box<dyn Error>> {
         preload_torch()?;
         if !tch::Cuda::is_available() {
@@ -117,7 +126,7 @@ impl PoseEngine {
         Ok(module)
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "torch"))]
     fn run_gpu(module: &tch::CModule, input: &[f32]) -> Result<Vec<f32>, Box<dyn Error>> {
         let _guard = tch::no_grad_guard();
         let input = tch::Tensor::f_from_slice(input)?
@@ -136,7 +145,7 @@ impl PoseEngine {
     }
 
     fn run_model(&mut self) -> Result<Vec<f32>, Box<dyn Error>> {
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "torch"))]
         if let Some(module) = &self.gpu {
             match Self::run_gpu(module, &self.input_buf) {
                 Ok(data) => return Ok(data),
@@ -146,7 +155,7 @@ impl PoseEngine {
                 }
             }
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "torch"))]
         if self.session.is_none() {
             self.session = Some(Self::load_cpu(&self.model_path)?);
             self.provider = "CPU".into();
@@ -214,15 +223,8 @@ impl PoseEngine {
                 );
                 [x, y, data[(b + 2) * CANDIDATES + best_col]]
             });
-            let low = kps[LOWER_BODY]
-                .iter()
-                .any(|kp| !kp[2].is_finite() || kp[2] < KEYPOINT_CONF);
-            let q = if low {
-                PoseQuality::LowConfidence
-            } else {
-                PoseQuality::Valid
-            };
-            (Some(kps), q)
+            let quality = classify_pose(&kps, width, height);
+            (Some(kps), quality)
         };
 
         let infer_ms = started.elapsed().as_millis() as u64;
@@ -236,6 +238,26 @@ impl PoseEngine {
                 infer_ms,
             },
         ))
+    }
+}
+
+fn classify_pose(keypoints: &[[f32; 3]; 17], width: u32, height: u32) -> PoseQuality {
+    // unproject clamps predictions outside the image to the border.
+    let visible = |i: usize| {
+        let [x, y, confidence] = keypoints[i];
+        confidence.is_finite()
+            && confidence >= KEYPOINT_CONF
+            && x > 0.0
+            && y > 0.0
+            && x < width as f32
+            && y < height as f32
+    };
+    if (11..=16).all(visible) {
+        PoseQuality::Valid
+    } else if TORSO.into_iter().all(visible) {
+        PoseQuality::UpperBody
+    } else {
+        PoseQuality::LowConfidence
     }
 }
 
@@ -256,6 +278,19 @@ fn unproject(x: f32, y: f32, width: u32, height: u32) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upper_body_requires_both_shoulders_and_hips_inside_the_image() {
+        let mut points = [[50.0, 50.0, 0.95]; 17];
+        assert_eq!(classify_pose(&points, 100, 100), PoseQuality::Valid);
+        points[15][1] = 100.0; // An ankle prediction outside the image was clamped.
+        assert_eq!(classify_pose(&points, 100, 100), PoseQuality::UpperBody);
+        points[12][2] = 0.2;
+        assert_eq!(classify_pose(&points, 100, 100), PoseQuality::LowConfidence);
+        points[12][2] = 0.95;
+        points[5][0] = 0.0;
+        assert_eq!(classify_pose(&points, 100, 100), PoseQuality::LowConfidence);
+    }
 
     #[test]
     fn reports_cpu_provider_and_auto_fallback_with_real_model() {
@@ -302,7 +337,16 @@ mod tests {
         let occ = engine.infer(&read("occluded.jpg")).unwrap();
         assert_eq!(
             (occ.quality, occ.keypoints.is_some()),
-            (PoseQuality::LowConfidence, true)
+            (PoseQuality::UpperBody, true)
+        );
+
+        let full = image::load_from_memory(&read("full_body.jpg")).unwrap();
+        let cropped = full.crop_imm(0, 0, 190, 365);
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        cropped.write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(
+            engine.infer(jpeg.get_ref()).unwrap().quality,
+            PoseQuality::UpperBody
         );
 
         let empty = engine.infer(&read("empty.jpg")).unwrap();
@@ -316,7 +360,7 @@ mod tests {
         assert!(engine.infer(&[]).is_err());
     }
 
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "torch"))]
     #[test]
     fn tch_gpu_matches_ort_cpu_and_reports_warm_timings() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -390,7 +434,7 @@ mod tests {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "torch"))]
 fn preload_torch() -> Result<(), Box<dyn Error>> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
@@ -411,6 +455,7 @@ fn preload_torch() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(any(windows, test))]
+#[cfg(any(test, all(windows, feature = "torch")))]
 fn torch_model_path(onnx: &Path, override_path: Option<std::ffi::OsString>) -> std::path::PathBuf {
     override_path.filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
         .unwrap_or_else(|| onnx.with_file_name("yolo11n-pose.torchscript"))

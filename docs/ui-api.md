@@ -7,7 +7,7 @@
 - 開啟畫面或需要刷新狀態時送 `{"type":"Ping"}`，核心依序送出 DeviceStatus、CalibrationStatus、Link。
 - 確認踏板空載後送 `{"type":"Tare"}`，一次取得四路零點。
 - 歸零後把已知重量的砝碼放在單一荷重元正上方，再送 `{"type":"Calibrate","channel":"FL","weight_kg":5.0}`。依序對 FL、FR、RL、RR 各做一次，每次等到這次操作結束再移動砝碼。結束的判斷：CalibrationStatus 的 `current.version` 比送出前大（成功），或 `error` 不是 null（失敗）。收樣期間送 Ping 也會收到 CalibrationStatus，此時版本不變、`error` 為 null，不代表已完成。收樣期間保持負載穩定。
-- 開始一局「光球守護」送 `StartGame`：`difficulty` 為 `"Basic"` 或 `"Advanced"`，`format` 為 `"Trials"`（題數制，`trials` 2～50 且為偶數，預設 10，`duration_ms` 必須為 `null`）或 `"Timed"`（計時制，`duration_ms` 10000～300000，預設 30000，`trials` 必須為 `null`）；`answer_ms` 範圍 1000～15000，`null` 時初階預設 6000、進階預設 4000。開局參數或前置條件不符時回 `GameError`。範例：`{"type":"StartGame","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":null}`、`{"type":"StartGame","user_id":"K01","difficulty":"Advanced","format":"Timed","trials":null,"duration_ms":30000,"answer_ms":4000}`。
+- 開始一局「光球守護」送 `StartGame`：`difficulty` 為 `"Basic"` 或 `"Advanced"`，`format` 為 `"Trials"`（題數制，`trials` 2～50 且為偶數，預設 10，`duration_ms` 必須為 `null`）或 `"Timed"`（計時制，`duration_ms` 10000～300000，預設 30000，`trials` 必須為 `null`）；`answer_ms` 範圍 2000～15000，`null` 時初階預設 6000、進階預設 4000。開局參數或前置條件不符時回 `GameError`。範例：`{"type":"StartGame","user_id":"K01","difficulty":"Basic","format":"Trials","trials":10,"duration_ms":null,"answer_ms":null}`、`{"type":"StartGame","user_id":"K01","difficulty":"Advanced","format":"Timed","trials":null,"duration_ms":30000,"answer_ms":4000}`。
 - 遊戲控制：手動暫停送 `{"type":"PauseGame"}`、確認續玩／繼續送 `{"type":"ResumeGame"}`（僅在 `resumable` 為 `true` 時接受）、提前結束送 `{"type":"EndGame"}`。不合時機送出時皆以 `GameError` 回應。
 
 - 紀錄與查詢（資料存在本機 SQLite，使用者代號只能新增、不能改或刪；場次與逐題明細寫入後不修改）。使用者代號只准英數、底線、連字號，1 到 32 字，重複回 `QueryError`。查詢失敗一律回 `{"type":"QueryError","request":"<指令名>","error":"…"}`，不會回 `GameError`。
@@ -25,7 +25,7 @@
 ## 事件
 
 - **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數、相機幀數、姿態推論完成數、被新幀覆蓋丟棄的相機幀數，以及姿態模型載入或推論失敗的最後一個錯誤。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":null,"pose_provider_error":null}`；未載入模型時例如 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型","pose_provider":null,"pose_provider_error":null}`。
-- **Pose** 每完成一幀姿態推論送一次。`frame_id` 從 1 依收到相機幀順序編號；`keypoints` 為 COCO 17 點的原圖像素座標與信心 `[x, y, confidence]`，`quality` 為 `"Valid"`、`"LowConfidence"`（左右髖、膝、踝索引 11～16 任一點信心 < 0.5）或 `"NoPerson"`（未偵測到人，此時 `keypoints` 為 `null`）；`infer_ms` 為單幀推論耗時毫秒數。推論失敗時不送此事件，錯誤記於 DeviceStatus 的 `pose_error`。
+- **Pose** 每完成一幀姿態推論送一次。`frame_id` 從 1 依收到相機幀順序編號；`keypoints` 為 COCO 17 點的原圖像素座標與信心 `[x, y, confidence]`，`quality` 為 `"Valid"`（雙側髖、膝、踝可追蹤）、`"UpperBody"`（下肢關節不足，但左右肩、髖都在畫面內且信心至少 0.5）、`"LowConfidence"`（關節點不足）或 `"NoPerson"`（未偵測到人，此時 `keypoints` 為 `null`）；`infer_ms` 為單幀推論耗時毫秒數。推論失敗時不送此事件，錯誤記於 DeviceStatus 的 `pose_error`。
 
 ```json
 {"type":"Pose","frame_id":1,"capture_us":33000,"width":640,"height":480,"keypoints":[[320.0,100.0,0.9375],[328.0,92.0,0.875],[312.0,92.0,0.875],[340.0,96.0,0.75],[300.0,96.0,0.75],[360.0,150.0,0.9375],[280.0,150.0,0.9375],[380.0,220.0,0.875],[260.0,220.0,0.875],[390.0,280.0,0.875],[250.0,280.0,0.875],[345.0,290.0,0.9375],[295.0,290.0,0.9375],[350.0,380.0,0.875],[290.0,380.0,0.875],[355.0,460.0,0.875],[285.0,460.0,0.875]],"quality":"Valid","infer_ms":28}
@@ -36,7 +36,7 @@
 ```
 - **CalibrationStatus** 在啟動、Ping、歸零或校正完成時送出。新版本範例 `{"type":"CalibrationStatus","current":{"version":1,"created_at_ms":1700000000000,"offset":[10.0,20.0,30.0,40.0],"scale":[null,null,null,null],"weight_kg":[null,null,null,null],"step":"tare"},"error":null}`。初始無版本時為 `{"type":"CalibrationStatus","current":null,"error":null}`。失敗時保留當前版本，例如 `{"type":"CalibrationStatus","current":null,"error":"請先歸零"}`。
 
-- **Sensor** 每個解碼成功的封包送一次。包含原始封包、累計解碼統計、四路公斤值與左側承重比例 `left_share`（`(FL + RL) / (FL + RL + FR + RR)`）。四路順序同上。缺零點、缺係數或該路無效時，對應的 `kg` 為 `null`；任一路 `kg` 為 `null` 或四路總重 < 5 kg 時，`left_share` 為 `null`。
+- **Sensor** 每個解碼成功的封包送一次。包含原始封包、累計解碼統計、四路公斤值與左側承重比例 `left_share`（`(FL + RL) / (FL + RL + FR + RR)`）。四路順序同上。缺零點、缺係數或該路無效時，對應的 `kg` 為 `null`；任一路 `kg` 為 `null` 或四路總重 < 0.6 kg 時，`left_share` 為 `null`。
 
 ```json
 {"type":"Sensor","frame":{"version":1,"seq":10,"t_ms":[1000,1001,1002,1003],"raw":[-8,7,-1,0],"valid_mask":5},"stats":{"frames":1,"comm_errors":0,"missing_frames":0,"seq_resets":0,"discarded_bytes":0},"kg":[null,null,null,null],"left_share":null}
@@ -47,12 +47,12 @@
 ```
 
 - **Link** 受力資料來源的連線狀態改變時送一次，收到 Ping 時也會送出目前狀態。`source` 為資料來源 `"Simulated"`（模擬，假板子）或 `"Device"`（實機），尚未收到任何來源通知時為 `null`。`state` 為 `"NeverConnected"`（從未連線）、`"Connected"`（已連線）、`"Stale"`（已連線但超過 500 ms 未收到四路都有效的封包）或 `"Disconnected"`（中斷）。範例：`{"type":"Link","state":"NeverConnected","source":null}`、`{"type":"Link","state":"Connected","source":"Simulated"}`、`{"type":"Link","state":"Connected","source":"Device"}`、`{"type":"Link","state":"Stale","source":"Simulated"}`、`{"type":"Link","state":"Disconnected","source":"Device"}`。
-- **Trigger** 左右腳踩下或放開成立時送一次（只用四路都有效且已校正的封包判定；同一側兩筆可用資料相隔超過 60 ms 就重新計時；單側佔比 ≥ 0.65 持續 100 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 5 kg、資料逾時或連線中斷時，已踩下的一側送出放開；這種放開的 `t_ms` 是該側最後收到那一包的板子時間）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
+- **Trigger** 左右腳踩下或放開成立時送一次（只用四路都有效且已校正的封包判定；同一側兩筆可用資料相隔超過 150 ms 就重新計時；單側佔比 ≥ 0.65 持續 300 ms 踩下、≤ 0.55 持續 100 ms 放開；總重 < 0.6 kg、資料逾時或連線中斷時，已踩下的一側送出放開；這種放開的 `t_ms` 是該側最後收到那一包的板子時間）。`side` 為 `"Left"` 或 `"Right"`，`t_ms` 為成立該包該側前路的板子時間。範例：`{"type":"Trigger","side":"Left","pressed":true,"t_ms":1100}`、`{"type":"Trigger","side":"Right","pressed":false,"t_ms":1500}`。
 - **camera-preview**（由 `ui` 直接以 Tauri 事件 `"camera-preview"` 送出，非 `"core-event"`）每秒最多送 15 張，payload 為單張相機 JPEG 的標準 Base64 字串（不含 `data:image/jpeg;base64,` 前綴，不帶 `frame_id`，只供畫面即時顯示、不保存）。網頁以 `listen("camera-preview", ({ payload }) => …)` 接收後轉成 `data:image/jpeg;base64,${payload}` 顯示。
 - **serial-status**（由 `ui` 直接以 Tauri 事件 `"serial-status"` 送出，非 `"core-event"`）踏板序列埠的模式與狀態，有變就送一次；網頁送 `Ping` 或呼叫 `serial_set` 時也會補送目前狀態。`mode` 為 `"off"`／`"auto"`／`"port"`，`state` 為 `"off"`／`"searching"`／`"connected"`／`"retrying"`，`port`、`error` 沒有時為 `null`。範例：`{"mode":"auto","port":"COM5","state":"connected","error":null}`、`{"mode":"port","port":"COM5","state":"retrying","error":"COM5 開不了（找不到此序列埠）"}`。
 - **序列埠指令**（Tauri 指令，非 `send_command`；序列埠屬 `ui` 不屬核心）：`invoke("serial_list")` 回埠名陣列，例如 `["COM3","COM5"]`；`invoke("serial_set", { mode })` 切換模式，`mode` 為 `{"kind":"off","name":null}`、`{"kind":"auto","name":null}` 或 `{"kind":"port","name":"COM5"}`。預設模式：有設 `SERIAL_PORT` 用該埠；否則 `DEBUG=1` 為 `off`（用 TCP 假板子）；否則 `auto`。模式不是 `off` 時，TCP 假板子的資料不轉送。自動偵測每秒掃描所有埠，以 115200 開啟、1.5 秒內收到 3 包有效封包就選定；連上、斷開送 `Input::Link`，`source` 為 `Device`。
 - **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"踏板未連線"}`。
-- **GameState** 遊戲狀態改變時送出。`phase` 為 `"WaitCenter" | "Prompt" | "Feedback" | "Paused" | "AnomalyPaused" | "Finished"`；`pause_reason` 為 `null | "Manual" | "Disconnected" | "Stale" | "PoseLost"`；`resumable` 代表目前送 `ResumeGame` 是否會被接受。
+- **GameState** 遊戲狀態改變時送出。`phase` 為 `"WaitCenter" | "Prompt" | "Feedback" | "Paused" | "AnomalyPaused" | "Finished"`；`pause_reason` 為 `null | "Manual" | "Disconnected" | "Stale"`；`resumable` 代表目前送 `ResumeGame` 是否會被接受。
 
 ```json
 {"type":"GameState","session_id":"S1700000000000","phase":"Prompt","trial_index":1,"trials":10,"score":0,"streak":0,"remaining_ms":null,"pause_reason":null,"resumable":false}
@@ -233,3 +233,11 @@ ListDrafts 與 GetDraft 必須帶 staff_id；以孩子授權檢查，越權回 Q
 ```json
 {"type":"Draft","request_id":null,"draft":{"draft_id":"D1765400000000-000000001","user_id":"K01","staff_id":"T01","status":"Rejected","question":"請整理這兩次的命中題數","used_sessions":["S1"],"text":"S1 命中 4 題","facts":[{"name":"命中題數","value":4.0,"unit":"題","session_id":"S1","questions":6}],"limits":[],"unverified_numbers":[],"model":"claude-code-main","notice":"草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷","created_at_ms":1765400000000,"reviews":[{"staff_id":"T01","edited_text":"請重新核對引用場次","approved":false,"at_ms":1765400100000}],"forbidden_terms":[]}}
 ```
+
+## 場次量測紀錄
+
+遊戲以踏板連線與校正作為開局條件。鏡頭未偵測到人或關節點不足時，繼續計時與接收踏板。踏板中斷或資料逾時仍會暫停。
+
+`{"type":"GetSessionRecording","session_id":"S1700000000000"}` 回傳 `SessionRecording`，帶 `session_id` 與 `csv`。舊場次或沒有收到量測值的場次，`csv` 為 `null`。場次結束時，量測資料與場次和答題紀錄一起寫入。
+
+每 100 ms 至多記一筆，包含開局後毫秒、封包序號，有效通道的原始值和公斤值、左側承重比例、姿態狀態與可用關節點。關節座標以原圖像素計，低信心、畫面外或半身未評估的下肢關節留白。沒有新姿態時，標記 `unavailable`，不保存影像。

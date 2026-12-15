@@ -1,4 +1,4 @@
-use crate::{link::LinkState, pose::PoseQuality, trigger::Side, Source};
+use crate::{link::LinkState, trigger::Side, Source};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -19,11 +19,10 @@ const MAX_DURATION_MS: u32 = 300_000;
 
 const DEFAULT_BASIC_ANSWER_MS: u32 = 6_000;
 const DEFAULT_ADV_ANSWER_MS: u32 = 4_000;
-const MIN_ANSWER_MS: u32 = 1_000;
+const MIN_ANSWER_MS: u32 = 2_000;
 const MAX_ANSWER_MS: u32 = 15_000;
 
 const FEEDBACK_MS: u64 = 1_000;
-const POSE_LOST_MS: u64 = 1_000;
 
 const SHARP_GUARD_STREAK: u32 = 3;
 const SIDE_CAPTAIN_HITS: u32 = 3;
@@ -44,19 +43,20 @@ pub enum PauseReason {
     Manual,
     Disconnected,
     Stale,
-    PoseLost,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Difficulty {
     Basic,
     Advanced,
+    Infinite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Format {
     Trials,
     Timed,
+    Endless,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,15 +108,17 @@ impl GameConfig {
                 }
                 (None, Some(d))
             }
+            Format::Endless => return Err("請使用無限模式的開始指令".into()),
         };
 
         let default_answer = match params.difficulty {
             Difficulty::Basic => DEFAULT_BASIC_ANSWER_MS,
             Difficulty::Advanced => DEFAULT_ADV_ANSWER_MS,
+            Difficulty::Infinite => return Err("請使用無限模式的開始指令".into()),
         };
         let answer_ms = params.answer_ms.unwrap_or(default_answer);
         if !(MIN_ANSWER_MS..=MAX_ANSWER_MS).contains(&answer_ms) {
-            return Err("作答時間必須在 1000 到 15000 毫秒之間".into());
+            return Err("作答時間必須在 2000 到 15000 毫秒之間".into());
         }
 
         Ok(Self {
@@ -172,6 +174,8 @@ pub struct SessionResult {
     pub left_hits: u32,
     pub right_hits: u32,
     pub best_streak: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<u32>,
     pub rt_left_ms: Option<f64>,
     pub rt_left_n: u32,
     pub rt_right_ms: Option<f64>,
@@ -226,6 +230,7 @@ impl Deck {
                 (false, VecDeque::from(list))
             }
             Format::Timed => (true, VecDeque::with_capacity(2)),
+            Format::Endless => (false, VecDeque::new()),
         };
         Self {
             difficulty: config.difficulty,
@@ -247,6 +252,7 @@ impl Deck {
         let (diff_min, diff_max, highlight) = match self.difficulty {
             Difficulty::Basic => (BASIC_DIFF_MIN, BASIC_DIFF_MAX, true),
             Difficulty::Advanced => (ADV_DIFF_MIN, ADV_DIFF_MAX, false),
+            Difficulty::Infinite => return None,
         };
         let diff = self.rng.range_inclusive(u32::from(diff_min), u32::from(diff_max)) as u8;
         let near = self
@@ -341,6 +347,7 @@ pub(crate) fn summarize(
         left_hits,
         right_hits,
         best_streak,
+        score: None,
         rt_left_ms: (rt_left_n > 0).then(|| rt_left_sum as f64 / f64::from(rt_left_n)),
         rt_left_n,
         rt_right_ms: (rt_right_n > 0).then(|| rt_right_sum as f64 / f64::from(rt_right_n)),
@@ -357,7 +364,6 @@ pub(crate) fn summarize(
 pub(crate) enum GameInput {
     Trigger { side: Side, pressed: bool },
     Link(LinkState),
-    Pose(PoseQuality),
     Pause,
     Resume,
     End,
@@ -398,8 +404,6 @@ pub(crate) struct GameSession {
     left_pressed: bool,
     right_pressed: bool,
     link_state: LinkState,
-    last_valid_pose_ms: u64,
-    pose_lost: bool,
     last_anomaly: Option<PauseReason>,
     pending_prompt: Option<PromptSpec>,
     prompt_at_ms: u64,
@@ -416,14 +420,14 @@ pub(crate) struct GameSession {
 
 impl GameSession {
     pub(crate) fn start(
-        session_id: String, config: GameConfig, seed: u64, now_ms: u64, last_valid_pose_ms: u64, pressed: (bool, bool),
+        session_id: String, config: GameConfig, seed: u64, now_ms: u64, pressed: (bool, bool),
     ) -> (Self, Vec<GameOutput>) {
         let (deck, time_left_ms) = (Deck::new(&config, seed), config.duration_ms);
         let mut session = Self {
             session_id, config, deck, session_started_ms: now_ms,
             phase: GamePhase::WaitCenter, trial_index: 0, score: 0, streak: 0,
             left_pressed: pressed.0, right_pressed: pressed.1,
-            link_state: LinkState::Connected, last_valid_pose_ms, pose_lost: false,
+            link_state: LinkState::Connected,
             last_anomaly: None, pending_prompt: None, prompt_at_ms: 0, wrong_shots: 0,
             first_side: None, first_at_ms: None, awaiting_release: false,
             answer_deadline_ms: None, feedback_deadline_ms: None,
@@ -442,7 +446,6 @@ impl GameSession {
         if self.phase == GamePhase::Finished {
             return None;
         }
-        let pose_dl = (!self.pose_lost).then_some(self.last_valid_pose_ms + POSE_LOST_MS);
         let session_dl = self
             .clock_running_since_ms
             .zip(self.time_left_ms)
@@ -452,7 +455,7 @@ impl GameSession {
             GamePhase::Feedback => self.feedback_deadline_ms,
             _ => None,
         };
-        [pose_dl, session_dl, phase_dl].into_iter().flatten().min()
+        [session_dl, phase_dl].into_iter().flatten().min()
     }
 
     pub(crate) fn step(&mut self, now_ms: u64, input: GameInput) -> Vec<GameOutput> {
@@ -492,22 +495,6 @@ impl GameSession {
                     out.push(self.state_output(now_ms));
                 }
             }
-            GameInput::Pose(PoseQuality::Valid) => {
-                let prev = self.snapshot();
-                self.last_valid_pose_ms = now_ms;
-                if self.pose_lost {
-                    self.pose_lost = false;
-                    if self.phase == GamePhase::AnomalyPaused {
-                        if let Some(reason) = self.active_anomaly() {
-                            self.last_anomaly = Some(reason);
-                        }
-                        if self.snapshot() != prev {
-                            out.push(self.state_output(now_ms));
-                        }
-                    }
-                }
-            }
-            GameInput::Pose(_) => {}
             GameInput::Pause => match self.phase {
                 GamePhase::WaitCenter | GamePhase::Prompt | GamePhase::Feedback => {
                     self.pause_timers(now_ms);
@@ -548,12 +535,6 @@ impl GameSession {
                     break;
                 }
             }
-            if !self.pose_lost && now_ms >= self.last_valid_pose_ms + POSE_LOST_MS {
-                let prev = self.snapshot();
-                self.pose_lost = true;
-                self.apply_anomaly(now_ms, prev, out);
-                continue;
-            }
             if self.phase == GamePhase::Prompt && self.answer_deadline_ms.is_some_and(|d| now_ms >= d) {
                 if let Some(spec) = self.pending_prompt.take() {
                     self.streak = 0;
@@ -582,7 +563,6 @@ impl GameSession {
         match self.link_state {
             LinkState::Disconnected | LinkState::NeverConnected => Some(PauseReason::Disconnected),
             LinkState::Stale => Some(PauseReason::Stale),
-            LinkState::Connected if self.pose_lost => Some(PauseReason::PoseLost),
             LinkState::Connected => None,
         }
     }
@@ -845,12 +825,12 @@ mod tests {
             assert!(GameConfig::from_params(p).is_err());
         }
 
-        for ok_ans in [1_000, 15_000] {
+        for ok_ans in [2_000, 15_000] {
             let mut p = params(Difficulty::Advanced, Format::Trials);
             p.answer_ms = Some(ok_ans);
             assert_eq!(GameConfig::from_params(p).unwrap().answer_ms, ok_ans);
         }
-        for bad_ans in [0, 999, 15_001] {
+        for bad_ans in [0, 1_999, 15_001] {
             let mut p = params(Difficulty::Advanced, Format::Trials);
             p.answer_ms = Some(bad_ans);
             assert!(GameConfig::from_params(p).is_err());
@@ -1017,7 +997,7 @@ mod tests {
         let cfg = GameConfig::from_params(p).unwrap();
 
         // 開局時左側踩著：先停在 WaitCenter (trial_index = 0)
-        let (mut game, out) = GameSession::start("S10".into(), cfg, 7, 100, 100, (true, false));
+        let (mut game, out) = GameSession::start("S10".into(), cfg, 7, 100, (true, false));
         assert_eq!(
             out,
             vec![GameOutput::GameState {
@@ -1039,7 +1019,6 @@ mod tests {
         assert_eq!(idx1, 1);
 
         // 第 1 題：首次選對（t=650，距出題 350 ms）
-        let _ = game.step(600, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(650, GameInput::Trigger { side: t1, pressed: true });
         assert!(matches!(out[0], GameOutput::Shot { hit: true, trial_index: 1, .. }));
         assert_eq!(
@@ -1070,7 +1049,6 @@ mod tests {
         ));
 
         // Feedback 1 秒到（t=1650），但 t1 仍踩著 → 停在 WaitCenter，不出下一題
-        let _ = game.step(1400, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(1650, GameInput::Timeout);
         assert_eq!(out.len(), 1);
         assert!(matches!(
@@ -1089,7 +1067,6 @@ mod tests {
 
         // 第 2 題：先踩錯，沒放開前踩另一側不觸發，放開後再踩目標側命中
         let wrong = other_side(t2);
-        let _ = game.step(2000, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(2100, GameInput::Trigger { side: wrong, pressed: true });
         assert_eq!(
             out,
@@ -1124,12 +1101,9 @@ mod tests {
 
         // 放開並走完 Feedback → 出第 3 題，整題不踩到時間到（漏擊）
         let _ = game.step(2500, GameInput::Trigger { side: t2, pressed: false });
-        let _ = game.step(2900, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(3400, GameInput::Timeout);
         let (idx3, _, _, _) = last_prompt(&out);
         assert_eq!(idx3, 3);
-        let _ = game.step(3800, GameInput::Pose(PoseQuality::Valid));
-        let _ = game.step(4700, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(5400, GameInput::Timeout);
         assert!(matches!(
             &out[0],
@@ -1138,13 +1112,10 @@ mod tests {
         ));
 
         // 第 4 題命中後，Feedback 1 秒結束直接 Completed（即使仍踩著也不用等放開）
-        let _ = game.step(5600, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(6400, GameInput::Timeout);
         let (idx4, t4, _, _) = last_prompt(&out);
         assert_eq!(idx4, 4);
-        let _ = game.step(6500, GameInput::Pose(PoseQuality::Valid));
         let _ = game.step(6600, GameInput::Trigger { side: t4, pressed: true });
-        let _ = game.step(7300, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(7600, GameInput::Timeout);
         assert!(game.is_finished());
         assert!(matches!(
@@ -1172,7 +1143,7 @@ mod tests {
         let cfg = GameConfig::from_params(p).unwrap();
 
         // 開局踩著停在 WaitCenter 2 秒：整局時間還沒開始扣
-        let (mut game, out) = GameSession::start("ST".into(), cfg, 11, 0, 0, (false, true));
+        let (mut game, out) = GameSession::start("ST".into(), cfg, 11, 0, (false, true));
         assert!(matches!(
             out[0],
             GameOutput::GameState {
@@ -1183,16 +1154,12 @@ mod tests {
                 ..
             }
         ));
-        let _ = game.step(900, GameInput::Pose(PoseQuality::Valid));
-        let _ = game.step(1800, GameInput::Pose(PoseQuality::Valid));
 
         // t=2000 放開出第 1 題，整局時鐘才從 t=2000 起算
         let out = game.step(2000, GameInput::Trigger { side: Side::Right, pressed: false });
         let (_, t1, _, _) = last_prompt(&out);
-        let _ = game.step(2500, GameInput::Pose(PoseQuality::Valid));
         let _ = game.step(2600, GameInput::Trigger { side: t1, pressed: true });
         let _ = game.step(2700, GameInput::Trigger { side: t1, pressed: false });
-        let _ = game.step(3400, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(3600, GameInput::Timeout); // 出第 2 題，已消耗 1600 ms，剩 8400 ms
         assert!(matches!(
             out[0],
@@ -1215,7 +1182,6 @@ mod tests {
                 ..
             }
         ));
-        let _ = game.step(8900, GameInput::Pose(PoseQuality::Valid));
         let out = game.step(9000, GameInput::Resume);
         assert!(matches!(
             out[0],
@@ -1228,9 +1194,6 @@ mod tests {
         ));
 
         // 持續補 Valid Pose 直到 t=17000 整局時間到（第 2 題還在 Prompt 中，不計入）
-        for ms in (9500..17000).step_by(800) {
-            let _ = game.step(ms, GameInput::Pose(PoseQuality::Valid));
-        }
         // 中間若第 2 題在 t=14000 漏擊，先推進一題讓 t=17000 剛好在下一題 Prompt 中到期
         let _ = game.step(14000, GameInput::Timeout); // 第 2 題漏擊 (questions=2)
         let _ = game.step(15000, GameInput::Timeout); // 出第 3 題 (Prompt 中)
@@ -1257,12 +1220,12 @@ mod tests {
     #[test]
     fn pauses_anomalies_priorities_commands_and_abort() {
         let cfg = GameConfig::from_params(params(Difficulty::Basic, Format::Trials)).unwrap();
-        let (mut game, out) = GameSession::start("SP".into(), cfg.clone(), 99, 0, 0, (false, false));
+        let (mut game, out) = GameSession::start("SP".into(), cfg.clone(), 99, 0, (false, false));
         let orig_q1 = last_prompt(&out);
         let wrong1 = other_side(orig_q1.1);
 
         // 在 Prompt 先踩錯一發，測試四種暫停（手動、斷線、逾時、姿態失效 1 秒）都會重出同一題且清掉之前的錯誤發射
-        for kind in ["manual", "disconnected", "stale", "pose_lost"] {
+        for kind in ["manual", "disconnected", "stale"] {
             let _ = game.step(100, GameInput::Trigger { side: wrong1, pressed: true });
             let _ = game.step(150, GameInput::Trigger { side: wrong1, pressed: false });
             match kind {
@@ -1277,7 +1240,6 @@ mod tests {
                             ..
                         }
                     ));
-                    let _ = game.step(250, GameInput::Pose(PoseQuality::Valid));
                     let out = game.step(300, GameInput::Resume);
                     assert_eq!(last_prompt(&out), orig_q1);
                 }
@@ -1299,7 +1261,6 @@ mod tests {
                         game.step(420, GameInput::Resume),
                         vec![GameOutput::GameError { error: "目前不能繼續".into() }]
                     );
-                    let _ = game.step(450, GameInput::Pose(PoseQuality::Valid));
                     let out = game.step(460, GameInput::Link(LinkState::Connected));
                     assert!(matches!(
                         out[0],
@@ -1326,34 +1287,8 @@ mod tests {
                             ..
                         }
                     ));
-                    let _ = game.step(650, GameInput::Pose(PoseQuality::Valid));
                     let _ = game.step(660, GameInput::Link(LinkState::Connected));
                     let out = game.step(700, GameInput::Resume);
-                    assert_eq!(last_prompt(&out), orig_q1);
-                }
-                "pose_lost" => {
-                    // 連續 1 秒沒有 Valid Pose（t=650 之後到 t=1650）
-                    let _ = game.step(1000, GameInput::Pose(PoseQuality::LowConfidence));
-                    let out = game.step(1650, GameInput::Timeout);
-                    assert!(matches!(
-                        out[0],
-                        GameOutput::GameState {
-                            phase: GamePhase::AnomalyPaused,
-                            pause_reason: Some(PauseReason::PoseLost),
-                            resumable: false,
-                            ..
-                        }
-                    ));
-                    let out = game.step(1700, GameInput::Pose(PoseQuality::Valid));
-                    assert!(matches!(
-                        out[0],
-                        GameOutput::GameState {
-                            phase: GamePhase::AnomalyPaused,
-                            resumable: true,
-                            ..
-                        }
-                    ));
-                    let out = game.step(1750, GameInput::Resume);
                     assert_eq!(last_prompt(&out), orig_q1);
                 }
                 _ => unreachable!(),
@@ -1369,14 +1304,12 @@ mod tests {
 
         // 異常發生在 Feedback：成績保留，繼續並放開後出第 2 題
         let _ = game.step(2000, GameInput::Link(LinkState::Stale));
-        let _ = game.step(2100, GameInput::Pose(PoseQuality::Valid));
         let _ = game.step(2150, GameInput::Link(LinkState::Connected));
         let out = game.step(2200, GameInput::Resume);
         assert!(matches!(out[0], GameOutput::GameState { phase: GamePhase::WaitCenter, trial_index: 1, score: 1, .. }));
 
         // 異常發生在 WaitCenter：成績保留，恢復並放開後出第 2 題
         let _ = game.step(2250, GameInput::Link(LinkState::Disconnected));
-        let _ = game.step(2300, GameInput::Pose(PoseQuality::Valid));
         let _ = game.step(2320, GameInput::Link(LinkState::Connected));
         let _ = game.step(2350, GameInput::Resume);
         let out = game.step(2400, GameInput::Trigger { side: orig_q1.1, pressed: false });
@@ -1388,22 +1321,13 @@ mod tests {
             vec![GameOutput::GameError { error: "目前不能繼續".into() }]
         );
 
-        // 手動暫停中發生多重異常：Paused → AnomalyPaused，且 Disconnected > Stale > PoseLost
+        // 手動暫停中發生多重異常：Paused → AnomalyPaused，且 Disconnected > Stale
         let _ = game.step(2500, GameInput::Pause);
         assert_eq!(
             game.step(2510, GameInput::Pause),
             vec![GameOutput::GameError { error: "目前不能暫停".into() }]
         );
-        let out = game.step(3300, GameInput::Timeout); // t=2300 + 1000 → PoseLost
-        assert!(matches!(
-            out[0],
-            GameOutput::GameState {
-                phase: GamePhase::AnomalyPaused,
-                pause_reason: Some(PauseReason::PoseLost),
-                resumable: false,
-                ..
-            }
-        ));
+        assert!(game.step(3300, GameInput::Timeout).is_empty());
         let out = game.step(3350, GameInput::Link(LinkState::Stale));
         assert!(matches!(
             out[0],
@@ -1422,18 +1346,7 @@ mod tests {
                 ..
             }
         ));
-        // 只恢復連線，姿態尚未恢復：resumable 仍為 false，原因降回 PoseLost
         let out = game.step(3450, GameInput::Link(LinkState::Connected));
-        assert!(matches!(
-            out[0],
-            GameOutput::GameState {
-                pause_reason: Some(PauseReason::PoseLost),
-                resumable: false,
-                ..
-            }
-        ));
-        // 姿態也恢復：resumable 才變 true
-        let out = game.step(3500, GameInput::Pose(PoseQuality::Valid));
         assert!(matches!(
             out[0],
             GameOutput::GameState {
@@ -1467,23 +1380,13 @@ mod tests {
     }
 
     #[test]
-    fn pose_lost_counts_from_last_valid_pose_before_start() {
-        let cfg = GameConfig::from_params(params(Difficulty::Basic, Format::Trials)).unwrap();
-        let (mut game, _) = GameSession::start("SP0".into(), cfg, 5, 1_000, 100, (false, false));
-        assert_eq!(game.next_deadline_ms(), Some(1_100));
-        assert!(game.step(1_099, GameInput::Timeout).is_empty());
-        let out = game.step(1_101, GameInput::Timeout);
-        assert!(matches!(out.as_slice(), [GameOutput::GameState { phase: GamePhase::AnomalyPaused, pause_reason: Some(PauseReason::PoseLost), resumable: false, .. }]));
-    }
-
-    #[test]
     fn timed_mode_streak_and_expiry_in_feedback_or_wait_center() {
         let mut p = params(Difficulty::Basic, Format::Timed);
         p.duration_ms = Some(10_000);
         p.answer_ms = Some(4_000);
         let cfg = GameConfig::from_params(p).unwrap();
 
-        let (mut game, out) = GameSession::start("ST1".into(), cfg.clone(), 3, 0, 0, (false, false));
+        let (mut game, out) = GameSession::start("ST1".into(), cfg.clone(), 3, 0, (false, false));
         assert!(matches!(out[0], GameOutput::GameState { phase: GamePhase::Prompt, streak: 0, .. }));
         let mut target = last_prompt(&out).1;
         for (press_ms, release_ms, next_ms, first_try, exp_streak) in [
@@ -1491,7 +1394,6 @@ mod tests {
             (1_800, 1_900, 2_800, true, 2),
             (3_400, 3_500, 4_400, false, 0),
         ] {
-            let _ = game.step(press_ms - 300, GameInput::Pose(PoseQuality::Valid));
             if !first_try {
                 let wrong = other_side(target);
                 assert!(matches!(game.step(press_ms - 200, GameInput::Trigger { side: wrong, pressed: true }).as_slice(), [GameOutput::Shot { hit: false, .. }]));
@@ -1500,42 +1402,30 @@ mod tests {
             let out = game.step(press_ms, GameInput::Trigger { side: target, pressed: true });
             assert!(matches!(out[2], GameOutput::GameState { phase: GamePhase::Feedback, streak, .. } if streak == exp_streak));
             let _ = game.step(release_ms, GameInput::Trigger { side: target, pressed: false });
-            let _ = game.step(next_ms - 400, GameInput::Pose(PoseQuality::Valid));
             let out = game.step(next_ms, GameInput::Timeout);
             assert!(matches!(out[0], GameOutput::GameState { phase: GamePhase::Prompt, streak, .. } if streak == exp_streak));
             target = last_prompt(&out).1;
         }
-        for ms in [4_800, 5_600, 6_400, 7_200, 8_000] {
-            let _ = game.step(ms, GameInput::Pose(PoseQuality::Valid));
-        }
         let _ = game.step(8_400, GameInput::Timeout);
-        let _ = game.step(8_800, GameInput::Pose(PoseQuality::Valid));
         let t5 = last_prompt(&game.step(9_400, GameInput::Timeout)).1;
-        let _ = game.step(9_500, GameInput::Pose(PoseQuality::Valid));
         assert!(matches!(game.step(9_600, GameInput::Trigger { side: t5, pressed: true })[2], GameOutput::GameState { phase: GamePhase::Feedback, streak: 1, .. }));
         assert!(matches!(
             game.step(10_000, GameInput::Timeout).as_slice(),
             [GameOutput::GameState { phase: GamePhase::Finished, streak: 1, remaining_ms: Some(0), .. }, GameOutput::SessionResult(SessionResult { status: SessionStatus::Completed, questions: 5, hits: 4, first_try: 3, misses: 1, best_streak: 2, .. })]
         ));
 
-        let (mut game2, out) = GameSession::start("ST2".into(), cfg, 9, 0, 0, (false, false));
+        let (mut game2, out) = GameSession::start("ST2".into(), cfg, 9, 0, (false, false));
         let t1 = last_prompt(&out).1;
         for (ms, ev) in [
             (500, GameInput::Trigger { side: t1, pressed: true }),
             (600, GameInput::Trigger { side: t1, pressed: false }),
-            (900, GameInput::Pose(PoseQuality::Valid)),
             (1_500, GameInput::Timeout),
-            (1_800, GameInput::Pose(PoseQuality::Valid)),
             (2_000, GameInput::Pause),
             (2_100, GameInput::Trigger { side: Side::Left, pressed: true }),
-            (2_400, GameInput::Pose(PoseQuality::Valid)),
         ] {
             let _ = game2.step(ms, ev);
         }
         assert!(matches!(game2.step(2_500, GameInput::Resume).as_slice(), [GameOutput::GameState { phase: GamePhase::WaitCenter, trial_index: 2, .. }]));
-        for ms in (3_000..10_500).step_by(800) {
-            let _ = game2.step(ms, GameInput::Pose(PoseQuality::Valid));
-        }
         assert!(matches!(
             game2.step(10_500, GameInput::Timeout).as_slice(),
             [GameOutput::GameState { phase: GamePhase::Finished, remaining_ms: Some(0), .. }, GameOutput::SessionResult(SessionResult { status: SessionStatus::Completed, questions: 1, hits: 1, .. })]

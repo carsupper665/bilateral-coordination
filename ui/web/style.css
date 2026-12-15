@@ -65,11 +65,12 @@ button:not(:disabled) { cursor: pointer; }
   #lightball-guard-competition .sky, #lightball-guard-competition .sides, #lightball-guard-competition .line-text { color: #ffe8ad; font-size: 13px; }
   #lightball-guard-competition .sides, #lightball-guard-competition .lanes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; text-align: center; }
   #lightball-guard-competition .sides { padding: 4px 0; }
-  #lightball-guard-competition .lane { display: grid; grid-template-rows: repeat(8,34px); border-radius: 11px 11px 4px 4px; overflow: hidden; border-bottom: 2px dashed #e4bf74; background: linear-gradient(90deg,#5b412a,#715533,#5b412a); }
+  #lightball-guard-competition [data-screen="game"] { --game-cell-height: clamp(38px,calc((100dvh - 320px) / 8),105px); }
+  #lightball-guard-competition .lane { display: grid; grid-template-rows: repeat(8,var(--game-cell-height)); border-radius: 11px 11px 4px 4px; overflow: hidden; border-bottom: 2px dashed #e4bf74; background: linear-gradient(90deg,#5b412a,#715533,#5b412a); }
   #lightball-guard-competition .cell { display: grid; place-items: center; border-bottom: 1px solid #ffecb439; min-width: 0; position: relative; }
   #lightball-guard-competition .cell:last-child { border-bottom: 0; }
-  #lightball-guard-competition .creature { width: 30px; height: 25px; display: grid; place-items: center; background: #a9d4a5; color: #203a2c; border-radius: 12px 12px 8px 8px; box-shadow: 0 4px 0 #6c9278; font: 800 14px/1 system-ui; position: relative; }
-  #lightball-guard-competition .creature::before { content: ""; position: absolute; width: 5px; height: 8px; top: -5px; left: 9px; border-radius: 3px; transform: rotate(-27deg); background: #cee6a5; }
+  #lightball-guard-competition .creature { width: 2.05em; height: 1.40em; display: grid; place-items: center; background: #a9d4a5; color: #203a2c; border-radius: 12px 12px 8px 8px; box-shadow: 0 4px 0 #6c9278; font: 800 clamp(21px,calc(var(--game-cell-height) * .55),54px)/1 system-ui; position: relative; }
+  #lightball-guard-competition .creature::before { content: ""; position: absolute; width: .33em; height: .5em; top: -.28em; left: .64em; border-radius: 3px; transform: rotate(-27deg); background: #cee6a5; }
   #lightball-guard-competition .creature.nearest { outline: 2px solid #ffe995; outline-offset: 3px; }
   #lightball-guard-competition .creature.hit { background: #ffe995; }
   #lightball-guard-competition .line-text { text-align: center; padding-top: 4px; }
@@ -152,6 +153,9 @@ button:not(:disabled) { cursor: pointer; }
 #lightball-guard-competition .comparison canvas { display: block; width: 100%; height: auto; }
 #lightball-guard-competition .camera-stage .camera-photo { width: auto; max-width: 100%; max-height: 50vh; margin: 0 auto; }
 #lightball-guard-competition .pose-overlay { object-fit: contain; }
+#lightball-guard-competition [data-screen="game"] :is(.sky, .sides, .feedback) { font-size: clamp(17px,2.25vw,24px); }
+#lightball-guard-competition [data-screen="game"] :is(.clock, .combo) { font-size: clamp(16px,2vw,21px); }
+#lightball-guard-competition [data-screen="game"] .side-icon { width: 1.3em; height: 1.3em; }
 #lightball-guard-competition .serial-row select { flex: 1 1 160px; width: auto; }
 #lightball-guard-competition #dev-serial-status { font-weight: 400; }
 #lightball-guard-competition textarea { font: inherit; color: inherit; padding: 8px 10px; width: 100%; background: var(--paper); border: 1px solid var(--line); border-radius: 9px; resize: vertical; }
@@ -199,18 +203,6 @@ button:not(:disabled) { cursor: pointer; }
     flex-direction: column;
   }
   #lightball-guard-competition .screen:not([hidden]) { flex: 1 0 auto; }
-  #lightball-guard-competition .lane { grid-template-rows: repeat(8,clamp(34px,calc((100vh - 500px) / 8),96px)); }
-  #lightball-guard-competition .creature {
-    font-size: clamp(14px,calc(5.147vh - 25.735px),39px);
-    width: 2.142857em;
-    height: 1.785714em;
-  }
-  #lightball-guard-competition .creature::before {
-    width: .357143em;
-    height: .571429em;
-    top: -.357143em;
-    left: .642857em;
-  }
   #lightball-guard-competition :is([data-screen="device"], [data-screen="pro"]) .camera-stage .camera-photo {
     width: 100%;
     max-height: none;
@@ -279,3 +271,129 @@ button:not(:disabled) { cursor: pointer; }
   #lightball-guard-competition [data-screen="ai"] .split > .box > :not(#ai-chat-list) { flex: 0 0 auto; }
   #lightball-guard-competition #ai-chat-list { flex: 1 1 0; }
 }
+
+#lightball-guard-competition .camera-feed { position: relative; }
+#lightball-guard-competition .camera-feed figcaption { min-height: 48px; padding-right: 112px; }
+#lightball-guard-competition .camera-enlarge {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 13px;
+  background: var(--button);
+  color: var(--button-text);
+}
+#lightball-guard-competition dialog.camera-enlarged {
+  box-sizing: border-box;
+  width: min(calc(100vw - 24px), 1500px);
+  max-width: none;
+  padding: 10px;
+}
+#lightball-guard-competition dialog.camera-enlarged > .row { margin-bottom: 8px; }
+#lightball-guard-competition dialog.camera-enlarged .camera-stage {
+  background: #172c28;
+  border-radius: 9px;
+  overflow: hidden;
+}
+#lightball-guard-competition [data-screen] dialog.camera-enlarged .camera-stage .camera-photo {
+  width: 100%;
+  height: max(0px, calc(100vh - 96px));
+  max-height: none;
+  object-fit: contain;
+}
+
+#lightball-guard-competition .rhythm-layout { max-width: 940px; margin-inline: auto; }
+#lightball-guard-competition .rhythm-stats {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  background: var(--wash);
+  padding: 7px;
+  border-radius: 14px;
+  text-align: center;
+}
+#lightball-guard-competition .rhythm-stats div { padding: 4px 2px; }
+#lightball-guard-competition .rhythm-stats span {
+  display: block;
+  font-size: clamp(11px, 1.75vw, 14px);
+  color: var(--muted-ink);
+}
+#lightball-guard-competition .rhythm-stats strong {
+  font-size: clamp(15px, 2.5vw, 26px);
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+#lightball-guard-competition .rhythm-board {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  position: relative;
+  gap: clamp(5px, 1.3vw, 14px);
+  padding: 6px;
+  min-height: 290px;
+  height: clamp(290px, calc(100dvh - 330px), 620px);
+  border-radius: 20px;
+  background: #261b36;
+}
+#lightball-guard-competition .rhythm-lane {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 2px solid #76509d;
+  background:
+    repeating-linear-gradient(to bottom, transparent 0 calc(16.666% - 1px), #dbc6fd29 calc(16.666% - 1px) 16.666%),
+    radial-gradient(ellipse at 50% 0, #774a9a, #3a275c 67%, #2e1f47);
+}
+#lightball-guard-competition .rhythm-hit-band {
+  position: absolute;
+  inset: 62% 0 22%;
+  background: linear-gradient(#ffe26d2e, #ffe26d80);
+  border-top: 2px dashed #ffe291b3;
+}
+#lightball-guard-competition .rhythm-receptor {
+  position: absolute;
+  inset: 78% 0 auto;
+  border-top: 3px solid #ffe47f;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 2px 1px;
+  font-size: clamp(16px, 3.15vw, 28px);
+  font-weight: 800;
+  color: #fff0ae;
+  background: linear-gradient(#251535bb, transparent);
+}
+#lightball-guard-competition .rhythm-receptor img { width: 1.18em; height: 1.18em; }
+#lightball-guard-competition .rhythm-lane.is-pressed .rhythm-receptor {
+  background: #ffe47f;
+  color: #2f1e32;
+}
+#lightball-guard-competition .rhythm-ball {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  width: clamp(42px, calc(8vw + 12px), 78px);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: radial-gradient(circle at 33% 28%, #fbf3ff 0 9%, #d2a9ff 12%, #9662df 62%, #64349b 100%);
+  border: 2px solid #eac9ff;
+  box-shadow: 0 0 14px #d4a1f8aa, 0 4px 8px #181226a0;
+}
+#lightball-guard-competition .rhythm-ball.is-ready {
+  background: radial-gradient(circle at 33% 28%, #fff 0 9%, #fff6b2 12%, #ffc845 59%, #d8892b 100%);
+  border-color: #fff6d6;
+  box-shadow: 0 0 22px #ffc954da, 0 4px 8px #22163eaa;
+}
+#lightball-guard-competition .rhythm-feedback {
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--wash);
+  text-align: center;
+  font-size: clamp(15px, 2.3vw, 20px);
+  font-weight: 750;
+}
+#lightball-guard-competition .rhythm-feedback[data-tone="hit"] { background: var(--sun); }
+#lightball-guard-competition .rhythm-feedback[data-tone="miss"] { background: var(--peach); }

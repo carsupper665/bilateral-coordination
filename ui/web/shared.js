@@ -1,5 +1,11 @@
 // 多個頁面共用：關節點繪製與封包完整率。
 const CONF_THRESHOLD = 0.5;
+export const POSE_LABELS = {
+  Valid: "下肢關節可追蹤",
+  UpperBody: "半身追蹤中（肩、髖）",
+  NoPerson: "未偵測到人",
+  LowConfidence: "姿態辨識不穩定",
+};
 const SKELETON = [
   [0, 1], [0, 2], [1, 3], [2, 4], [5, 6],
   [5, 7], [7, 9], [6, 8], [8, 10], [5, 11], [6, 12],
@@ -33,7 +39,9 @@ export function drawPose(canvas, pose, colors) {
 
   // 畫在影像座標系，CSS 縮放時線寬與點大小一起縮放。
   const scale = pose.width / 640;
+  const upperBody = pose.quality === "UpperBody";
   for (const [a, b] of SKELETON) {
+    if (upperBody && (a >= 13 || b >= 13)) continue;
     const start = pose.keypoints[a];
     const end = pose.keypoints[b];
     if (!start || !end) continue;
@@ -47,7 +55,8 @@ export function drawPose(canvas, pose, colors) {
   }
   ctx.setLineDash([]);
 
-  for (let i = 0; i < pose.keypoints.length; i += 1) {
+  const pointCount = upperBody ? 13 : pose.keypoints.length;
+  for (let i = 0; i < pointCount; i += 1) {
     const [x, y, conf] = pose.keypoints[i];
     const color = LEFT_JOINTS.has(i)
       ? colors.left
@@ -69,6 +78,42 @@ export function drawPose(canvas, pose, colors) {
       ctx.stroke();
     }
   }
+}
+
+export function enableCameraEnlarge(stage) {
+  const figure = stage.closest("figure");
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "action camera-enlarge";
+  open.textContent = "放大畫面";
+  open.disabled = true;
+
+  const dialog = document.createElement("dialog");
+  dialog.className = "camera-enlarged";
+  dialog.setAttribute("aria-label", "攝影機預覽");
+  const header = document.createElement("div");
+  header.className = "row spread";
+  const title = document.createElement("strong");
+  title.textContent = "攝影機預覽";
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "action";
+  close.textContent = "關閉";
+  header.append(title, close);
+  dialog.append(header);
+
+  figure.querySelector("figcaption").after(open);
+  stage.after(dialog);
+  open.addEventListener("click", () => {
+    dialog.append(stage);
+    dialog.showModal();
+  });
+  close.addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => {
+    dialog.before(stage);
+    open.focus();
+  });
+  return open;
 }
 
 export function packetIntegrity(stats) {
