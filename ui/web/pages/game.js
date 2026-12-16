@@ -2,7 +2,6 @@ const GRID_CELLS = 8;
 const ANOMALY_LABELS = {
   Disconnected: "踏板斷線",
   Stale: "資料逾時",
-  PoseLost: "姿態追蹤失效",
 };
 
 export function initGame(app) {
@@ -123,7 +122,7 @@ export function initGame(app) {
       const el = document.createElement("div");
       el.className = "creature";
       if (ev.highlight && ev.target === side) el.classList.add("nearest");
-      el.textContent = String(dist);
+      if (ev.highlight) el.textContent = String(dist);
       cells[idx].appendChild(el);
       creatures[side] = el;
     };
@@ -132,7 +131,7 @@ export function initGame(app) {
 
     answerBar.style.width = "100%";
     answerAnim = { startAt: performance.now(), durationMs: ev.answer_ms, running: true };
-    setFeedback("neutral", "踩向比較近的那一側！");
+    setFeedback("neutral", "踩住比較近的那一側，維持 0.3 秒。");
     ensureRaf();
   }
 
@@ -172,7 +171,8 @@ export function initGame(app) {
     if (ev.type === "GameState") {
       lastState = ev;
       app.state.gameActive = ev.phase !== "Finished";
-      if (ev.session_id !== sessionId) {
+      const newSession = ev.session_id !== sessionId;
+      if (newSession) {
         sessionId = ev.session_id;
         app.state.trialResults = [];
         clearLanes();
@@ -180,7 +180,7 @@ export function initGame(app) {
         prePausePhase = "WaitCenter";
       }
       controlErrorEl.hidden = true;
-      if (ev.phase !== "Finished" && app.state.page !== "game" && app.state.page !== "pro") {
+      if (ev.phase !== "Finished" && (newSession || !["game", "pro", "manual"].includes(app.state.page))) {
         app.goTo("game");
       }
 

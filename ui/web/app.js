@@ -1,8 +1,11 @@
+import { POSE_LABELS } from "./shared.js";
 import { initSettings } from "./pages/settings.js";
 import { initHome } from "./pages/home.js";
 import { initDevice } from "./pages/device.js";
 import { initCalibration } from "./pages/calibration.js";
 import { initGame } from "./pages/game.js";
+import { initRhythm } from "./pages/rhythm.js";
+import { initGameMusic } from "./pages/music.js";
 import { initResult } from "./pages/result.js";
 import { initPro } from "./pages/pro.js";
 import { initHistory } from "./pages/history.js";
@@ -18,11 +21,6 @@ const LINK_LABELS = {
   Disconnected: "中斷",
 };
 const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
-const POSE_LABELS = {
-  Valid: "偵測到人",
-  NoPerson: "未偵測到",
-  LowConfidence: "偵測到人",
-};
 
 const state = {
   page: "home",
@@ -31,10 +29,11 @@ const state = {
   source: null,
   deviceStatus: null,
   lastPose: null,
-  lastPoseAtMs: 0,
   calibrationStatus: null,
   lastSensor: null,
   pressed: { Left: false, Right: false },
+  rhythmPressed: { Left: false, Right: false },
+  rhythmInputReady: false,
   trialResults: [],
   lastSessionResult: null,
   gameActive: false,
@@ -46,7 +45,7 @@ const STAFF_STORAGE_KEY = "bilateral.staff_id";
 
 // 核心查詢依送出順序處理；保留來源，分派無 request_id 的查詢回應。
 const queryQueue = [];
-const QUERY_EVENTS = { ListUsers: "Users", AddUser: "Users", ListGrantedUsers: "Users", QuerySessions: "Sessions", ListDrafts: "Drafts", ReviewDraft: "Draft", RejectDraft: "Draft", GetDraft: "Draft" };
+const QUERY_EVENTS = { ListUsers: "Users", AddUser: "Users", ListGrantedUsers: "Users", QuerySessions: "Sessions", GetLeaderboard: "Leaderboard", ListDrafts: "Drafts", ReviewDraft: "Draft", RejectDraft: "Draft", GetDraft: "Draft" };
 const coreListeners = [];
 const previewListeners = [];
 const pageListeners = [];
@@ -80,7 +79,10 @@ function renderStatusBar() {
   statusUser.textContent = uid ? `代號：${uid}` : "";
 
   const { difficulty, format, answerSec } = state.config;
-  if (difficulty && format) {
+  if (difficulty === "Infinite") {
+    statusMode.textContent = "模式：無限模式";
+    statusMode.hidden = false;
+  } else if (difficulty && format) {
     const diff = difficulty === "Basic" ? "初階" : "進階";
     const fmt = format === "Trials" ? "10 題" : "30 秒";
     const secText = answerSec === null ? "—" : `${answerSec} 秒`;
@@ -139,18 +141,25 @@ function handleCoreEvent(payload) {
   if (payload.type === "Link") {
     state.linkState = payload.state;
     state.source = payload.source ?? null;
-    if (payload.state !== "Connected") state.pressed = { Left: false, Right: false };
+    if (payload.state !== "Connected") {
+      state.pressed = { Left: false, Right: false };
+      state.rhythmPressed = { Left: false, Right: false };
+    }
   } else if (payload.type === "DeviceStatus") {
     state.deviceStatus = payload;
   } else if (payload.type === "Pose") {
     state.lastPose = payload;
-    state.lastPoseAtMs = performance.now();
   } else if (payload.type === "CalibrationStatus") {
     state.calibrationStatus = payload;
   } else if (payload.type === "Sensor") {
     state.lastSensor = payload;
   } else if (payload.type === "Staff") {
     renderStaff(payload.items);
+  } else if (payload.type === "RhythmInput") {
+    state.rhythmInputReady = payload.enabled;
+    if (!payload.enabled) state.rhythmPressed = { Left: false, Right: false };
+  } else if (payload.type === "RhythmTrigger" && (payload.side === "Left" || payload.side === "Right")) {
+    state.rhythmPressed[payload.side] = Boolean(payload.pressed);
   } else if (payload.type === "Trigger" && (payload.side === "Left" || payload.side === "Right")) {
     state.pressed[payload.side] = Boolean(payload.pressed);
   }
@@ -169,6 +178,7 @@ function handleCoreEvent(payload) {
 
 function buildStartCommand() {
   const { userId, difficulty, format, answerSec } = state.config;
+  if (difficulty === "Infinite") throw new Error("請從設備檢查開啟無限模式");
   if (!userId.trim() || !difficulty || !format) {
     throw new Error("請先回首頁填寫代號並選擇難度與局長");
   }
@@ -208,22 +218,45 @@ initDevice(app);
 initSettings(app);
 initCalibration(app);
 initGame(app);
+app.rhythm = initRhythm(app, initGameMusic(app));
 initResult(app);
 initPro(app);
 initHistory(app);
 initLeaderboard(app);
 initAi(app);
+const manualReturn = document.querySelector("#manual-return");
+function syncManual() {
+  manualReturn.hidden = !(app.rhythm.isActive() || state.gameActive);
+}
+app.onPageChange((page) => { if (page === "manual") syncManual(); });
+app.onCoreEvent((event) => {
+  if (state.page === "manual" && ["GameState", "RhythmSessionStarted", "RhythmSessionFinished", "RhythmSessionError"].includes(event.type)) syncManual();
+});
+document.querySelector("#manual-home").addEventListener("click", () => goTo("home"));
+manualReturn.addEventListener("click", () => {
+  if (app.rhythm.isActive()) goTo("rhythm");
+  else if (state.gameActive) goTo("game");
+});
 renderStatusBar();
 
 const shutdownDialog = document.querySelector("#shutdown-dialog");
 let shutdownGameState = null;
 let shutdownPending = false;
 let shutdownPauseReady = null;
+let shutdownRhythm = false;
+let rhythmWasRunning = false;
 
 async function requestShutdown(active) {
   if (shutdownPending) return;
   shutdownPending = true;
   try {
+    shutdownRhythm = app.rhythm.isActive();
+    if (shutdownRhythm) {
+      rhythmWasRunning = app.rhythm.pauseForClose();
+      shutdownDialog.showModal();
+      document.querySelector("#shutdown-cancel").focus();
+      return;
+    }
     if (!active) {
       await sendCommand({ type: "Shutdown" });
       return;
@@ -255,9 +288,15 @@ async function requestShutdown(active) {
 }
 
 async function finishShutdown(confirm) {
+  const buttons = [...shutdownDialog.querySelectorAll("button")];
+  if (buttons.some((button) => button.disabled)) return;
   try {
+    for (const button of buttons) button.disabled = true;
     if (confirm) {
+      if (shutdownRhythm) await app.rhythm.finishForClose();
       await sendCommand({ type: "Shutdown" });
+    } else if (shutdownRhythm) {
+      app.rhythm.resumeAfterClose(rhythmWasRunning);
     } else if (shutdownGameState?.resumable) {
       await sendCommand({ type: "ResumeGame" });
     }
@@ -267,6 +306,8 @@ async function finishShutdown(confirm) {
     shutdownPending = false;
     shutdownPauseReady = null;
     window.alert(String(error));
+  } finally {
+    for (const button of buttons) button.disabled = false;
   }
 }
 

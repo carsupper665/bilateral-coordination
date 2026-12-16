@@ -1,4 +1,4 @@
-const MIN_ANSWER_SEC = 1;
+const MIN_ANSWER_SEC = 2;
 const MAX_ANSWER_SEC = 15;
 const DEFAULT_ADVANCED_SEC = 4;
 const BADGE_NAMES = { GardenRookie: "花園新手", SharpGuard: "神準守護員", SideCaptain: "左右小隊長" };
@@ -35,6 +35,7 @@ export function initHome(app) {
 
   const diffButtons = document.querySelectorAll("[data-difficulty]");
   const formatButtons = document.querySelectorAll("[data-format]");
+  const formatOptions = document.querySelector("#home-format-options");
   const answerWrap = document.querySelector("#home-answer-wrap");
   const answerInput = document.querySelector("#home-answer-sec");
   const errorEl = document.querySelector("#home-error");
@@ -77,6 +78,8 @@ export function initHome(app) {
       btn.setAttribute("aria-pressed", String(btn.dataset.format === config.format));
     }
     const isAdvanced = config.difficulty === "Advanced";
+    const isInfinite = config.difficulty === "Infinite";
+    formatOptions.hidden = isInfinite;
     answerWrap.hidden = !isAdvanced;
 
     let answerValid = true;
@@ -97,10 +100,7 @@ export function initHome(app) {
     }
 
     nextBtn.disabled = !(
-      config.userId.trim().length > 0 &&
-      config.difficulty &&
-      config.format &&
-      answerValid
+      config.userId.trim() && config.difficulty && (isInfinite || (config.format && answerValid))
     );
     app.renderStatusBar();
   }

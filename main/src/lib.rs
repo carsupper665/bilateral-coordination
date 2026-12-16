@@ -5,6 +5,8 @@ mod game;
 mod link;
 pub mod llm;
 mod pose;
+mod recording;
+mod rhythm_record;
 pub mod sensor;
 mod store;
 pub mod summary;
@@ -21,6 +23,7 @@ use link::Link;
 pub use link::LinkState;
 use pose::PoseEngine;
 pub use pose::PoseQuality;
+pub use rhythm_record::RhythmSummary;
 use sensor::{DecodeStats, Decoder, SensorFrame};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -36,7 +39,6 @@ use tokio::time::{self, Instant};
 pub use trigger::Side;
 use trigger::Trigger;
 
-const POSE_READY_WINDOW: Duration = Duration::from_secs(1);
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -65,6 +67,9 @@ pub enum Command {
         trials: Option<u32>, duration_ms: Option<u32>, answer_ms: Option<u32>,
     },
     PauseGame,
+    SetRhythmInput { enabled: bool },
+    StartRhythmSession { user_id: String },
+    FinishRhythmSession { session_id: String, summary: RhythmSummary },
     ResumeGame,
     EndGame,
     RequestShutdown,
@@ -77,6 +82,7 @@ pub enum Command {
         difficulty: Option<Difficulty>, format: Option<Format>,
     },
     GetSession { session_id: String },
+    GetSessionRecording { session_id: String },
     CompareSessions { user_id: String, difficulty: Option<Difficulty>, format: Option<Format> },
     GetPersonalBest { session_id: String },
     GetLeaderboard {
@@ -134,6 +140,11 @@ pub enum Event {
         pressed: bool,
         t_ms: u32,
     },
+    RhythmInput { enabled: bool },
+    RhythmTrigger { side: Side, pressed: bool, t_ms: u32 },
+    RhythmSessionStarted { session_id: String },
+    RhythmSessionFinished { result: SessionResult },
+    RhythmSessionError { error: String },
     #[serde(skip_deserializing)]
     Sensor {
         frame: SensorFrame,
@@ -157,6 +168,7 @@ pub enum Event {
     Users { user_ids: Vec<String> },
     Sessions { items: Vec<SessionResult> },
     SessionDetail { result: SessionResult, trials: Vec<TrialResult> },
+    SessionRecording { session_id: String, csv: Option<String> },
     Comparable { groups: Vec<ComparableGroup> },
     PersonalBest { session_id: String, best: Option<SessionResult> },
     Leaderboard { items: Vec<LeaderboardEntry> },
@@ -220,6 +232,7 @@ pub async fn spawn(config: Config) -> Result<Handle, Error> {
                         if event_tx.send(Event::Link { state: next, source: state.source }).await.is_err()
                             || step_game(&mut state, &event_tx, now, GameInput::Link(next)).await.is_err()
                             || apply_triggers(&mut state, &event_tx, now, released).await.is_err()
+                            || clear_rhythm_press(&mut state, &event_tx).await.is_err()
                         {
                             break;
                         }
@@ -328,10 +341,12 @@ struct StreamState {
     pose_provider: Option<String>,
     pose_provider_error: Option<String>,
     pose_worker: Option<PoseChannel>,
-    last_valid_pose_at: Option<Instant>,
+    latest_pose: Option<recording::PoseReading>,
     link: Link,
     source: Option<Source>,
     trigger: Trigger,
+    rhythm_trigger: Option<Trigger>,
+    rhythm_recording: Option<rhythm_record::RhythmRecording>,
     left_pressed: bool,
     right_pressed: bool,
     game: Option<GameSession>,
@@ -346,6 +361,7 @@ struct GameMeta {
     source: Source,
     calibration_version: Option<i64>,
     trials: Vec<TrialResult>,
+    recording: recording::SessionRecording,
 }
 
 impl GameMeta {
@@ -366,7 +382,7 @@ impl GameMeta {
 }
 
 /// 先存再送：這位使用者第一場完成的場次加上「花園新手」，寫入失敗時回傳要送出的 `QueryError`。
-async fn save_finished(db: &SqlitePool, trials: &[TrialResult], outs: &mut [GameOutput]) -> Option<Event> {
+async fn save_finished(db: &SqlitePool, trials: &[TrialResult], csv: Option<&str>, outs: &mut [GameOutput]) -> Option<Event> {
     let GameOutput::SessionResult(result) = outs.iter_mut().find(|out| matches!(out, GameOutput::SessionResult(_)))? else {
         return None;
     };
@@ -374,11 +390,13 @@ async fn save_finished(db: &SqlitePool, trials: &[TrialResult], outs: &mut [Game
         let mut with_badge = result.clone();
         if result.status == SessionStatus::Completed {
             let past = store::query_sessions(db, &result.user_id, None, None, None, None).await?;
-            if !past.iter().any(|item| item.status == SessionStatus::Completed) {
+            if !past.iter().any(|item| {
+                item.format != Format::Endless && item.status == SessionStatus::Completed
+            }) {
                 with_badge.badges.insert(0, store::GARDEN_ROOKIE.into());
             }
         }
-        store::save_session(db, &with_badge, trials).await?;
+        store::save_session(db, &with_badge, trials, csv).await?;
         Ok::<_, Error>(with_badge)
     };
     match saved.await {
@@ -415,6 +433,12 @@ async fn run_query(db: &SqlitePool, command: Command) -> Event {
             store::get_session(db, &session_id)
                 .await
                 .map(|(result, trials)| Event::SessionDetail { result, trials }),
+        ),
+        Command::GetSessionRecording { session_id } => (
+            "GetSessionRecording",
+            store::get_session_recording(db, &session_id)
+                .await
+                .map(|csv| Event::SessionRecording { session_id, csv }),
         ),
         Command::CompareSessions { user_id, difficulty, format } => (
             "CompareSessions",
@@ -495,10 +519,12 @@ impl StreamState {
             pose_provider: None,
             pose_provider_error: None,
             pose_worker,
-            last_valid_pose_at: None,
+            latest_pose: None,
             link: Link::default(),
             source: None,
             trigger: Trigger::default(),
+            rhythm_trigger: None,
+            rhythm_recording: None,
             left_pressed: false,
             right_pressed: false,
             game: None,
@@ -575,6 +601,30 @@ async fn handle_command(
     events: &mpsc::Sender<Event>,
 ) -> Result<(), ()> {
     match command {
+        Command::SetRhythmInput { enabled } => {
+            if enabled {
+                state.rhythm_trigger.get_or_insert_with(Trigger::default);
+            } else {
+                state.rhythm_trigger = None;
+            }
+            events.send(Event::RhythmInput { enabled }).await.map_err(|_| ())?;
+        }
+        Command::StartRhythmSession { user_id } => {
+            let result = begin_rhythm(state, calibration, user_id).await;
+            let event = match result {
+                Ok(session_id) => Event::RhythmSessionStarted { session_id },
+                Err(error) => Event::RhythmSessionError { error: error.to_string() },
+            };
+            events.send(event).await.map_err(|_| ())?;
+        }
+        Command::FinishRhythmSession { session_id, summary } => {
+            let result = finish_rhythm(state, &session_id, summary).await;
+            let event = match result {
+                Ok(result) => Event::RhythmSessionFinished { result },
+                Err(error) => Event::RhythmSessionError { error: error.to_string() },
+            };
+            events.send(event).await.map_err(|_| ())?;
+        }
         Command::Tare | Command::Calibrate { .. } => {
             let load = match command {
                 Command::Calibrate { channel, weight_kg } => Some((channel, weight_kg)),
@@ -667,19 +717,14 @@ async fn handle_command(
             let ready_cal = calibration.current.as_ref().is_some_and(|c| {
                 c.offset.iter().all(Option::is_some) && c.scale.iter().all(Option::is_some)
             });
-            let ready_pose = state
-                .last_valid_pose_at
-                .is_some_and(|t| now.saturating_duration_since(t) <= POSE_READY_WINDOW);
             let precheck_err = if state.game.is_some() {
                 Some("遊戲進行中")
+            } else if state.rhythm_recording.is_some() {
+                Some("請先結束本局無限模式")
             } else if state.link.state() != LinkState::Connected {
                 Some("踏板未連線")
             } else if !ready_cal {
                 Some("尚未校正")
-            } else if state.pose_worker.is_none() {
-                Some("姿態辨識無法使用")
-            } else if !ready_pose {
-                Some("未偵測到人")
             } else {
                 None
             };
@@ -702,19 +747,18 @@ async fn handle_command(
                 .unwrap_or_default()
                 .as_millis();
             let now_ms = state.mono_ms(now);
-            let last_valid_pose_ms = state.last_valid_pose_at.map_or(now_ms, |t| state.mono_ms(t));
             let mut meta = GameMeta {
                 started_at_ms: unix_ms as i64,
                 source,
                 calibration_version: calibration.current.as_ref().map(|c| c.version),
                 trials: Vec::new(),
+                recording: recording::SessionRecording::new(now),
             };
             let (session, mut outs) = GameSession::start(
                 format!("S{unix_ms}"),
                 config,
                 (unix_ms as u64) ^ now_ms,
                 now_ms,
-                last_valid_pose_ms,
                 (state.left_pressed, state.right_pressed),
             );
             meta.fill(&mut outs);
@@ -783,6 +827,57 @@ async fn handle_command(
     Ok(())
 }
 
+async fn begin_rhythm(
+    state: &mut StreamState,
+    calibration: &CalibrationState,
+    user_id: String,
+) -> Result<String, Error> {
+    if state.game.is_some() || state.rhythm_recording.is_some() {
+        return Err("請先結束進行中的遊戲".into());
+    }
+    if !store::user_exists(&state.db, &user_id).await? {
+        return Err("找不到這個使用者代號".into());
+    }
+    if state.link.state() != LinkState::Connected || state.rhythm_trigger.is_none() {
+        return Err("請先連線並開啟無限模式的踏板判定".into());
+    }
+    let source = state.source.ok_or("踏板未連線")?;
+    let calibration = calibration.current.as_ref().filter(|c| {
+        c.offset.iter().all(Option::is_some) && c.scale.iter().all(Option::is_some)
+    }).ok_or("請先完成四路荷重元校正")?;
+    let started_at_ms = unix_now_ms();
+    let id = format!("R{started_at_ms}");
+    state.rhythm_recording = Some(rhythm_record::RhythmRecording {
+        id: id.clone(),
+        user_id,
+        started_at_ms,
+        source,
+        calibration_version: calibration.version,
+        samples: recording::SessionRecording::new(Instant::now()),
+        finished: None,
+    });
+    Ok(id)
+}
+
+async fn finish_rhythm(
+    state: &mut StreamState,
+    session_id: &str,
+    summary: RhythmSummary,
+) -> Result<SessionResult, Error> {
+    let recording = state.rhythm_recording.as_mut()
+        .filter(|recording| recording.id == session_id)
+        .ok_or("找不到本局無限模式的紀錄")?;
+    if recording.finished.is_none() {
+        recording.finished = Some(recording.summarize(summary)?);
+    }
+    let result = recording.finished.as_ref().unwrap();
+    let csv = recording.csv(result.score.unwrap_or_default(), result.best_streak);
+    store::save_session(&state.db, result, &[], Some(&csv)).await?;
+    let result = result.clone();
+    state.rhythm_recording = None;
+    Ok(result)
+}
+
 async fn process_pose(
     output: PoseMsg,
     state: &mut StreamState,
@@ -795,23 +890,21 @@ async fn process_pose(
         }
         Ok(PoseOutput::Frame(event)) => {
             state.pose_frames += 1;
-            let now = Instant::now();
-            let quality = match &*event {
-                Event::Pose { quality, .. } => {
-                    if *quality == PoseQuality::Valid {
-                        state.last_valid_pose_at = Some(now);
-                    }
-                    Some(*quality)
-                }
-                _ => None,
-            };
-            events.send(*event).await.map_err(|_| ())?;
-            if let Some(q) = quality {
-                step_game(state, events, now, GameInput::Pose(q)).await?;
+            if let Event::Pose { frame_id, width, height, quality, keypoints, .. } = &*event {
+                state.latest_pose = Some(recording::PoseReading {
+                    at: Instant::now(),
+                    frame_id: *frame_id,
+                    size: (*width, *height),
+                    quality: *quality,
+                    keypoints: *keypoints,
+                });
+                state.pose_error = None;
             }
+            events.send(*event).await.map_err(|_| ())?;
         }
         Err((error, fatal)) => {
             state.pose_error = Some(error);
+            state.latest_pose = None;
             if fatal {
                 state.pose_worker = None;
             }
@@ -842,6 +935,7 @@ async fn process_input(
                 if !connected {
                     let released = state.trigger.release_all();
                     apply_triggers(state, events, now, released).await?;
+                    clear_rhythm_press(state, events).await?;
                 }
             }
         }
@@ -868,7 +962,7 @@ async fn process_input(
                     .current
                     .as_ref()
                     .map_or([None; 4], |v| v.kg(&frame));
-                let (left_share, triggers) = match kg {
+                let (left_share, triggers, rhythm_triggers) = match kg {
                     [Some(fl), Some(fr), Some(rl), Some(rr)]
                         if [fl, fr, rl, rr].iter().all(|v| v.is_finite()) =>
                     {
@@ -876,10 +970,19 @@ async fn process_input(
                         (
                             trigger::shares(valid).map(|(left, _)| left),
                             state.trigger.push(&frame, valid),
+                            state.rhythm_trigger.as_mut().map_or_else(Vec::new, |trigger| trigger.push(&frame, valid)),
                         )
                     }
-                    _ => (None, Vec::new()),
+                    _ => (None, Vec::new(), Vec::new()),
                 };
+                if let Some(meta) = &mut state.game_meta {
+                    meta.recording.sample(now, &frame, kg, left_share, state.latest_pose.as_ref());
+                }
+                if let Some(recording) = &mut state.rhythm_recording {
+                    if recording.finished.is_none() {
+                        recording.samples.sample(now, &frame, kg, left_share, state.latest_pose.as_ref());
+                    }
+                }
                 let event = Event::Sensor {
                     frame,
                     stats: state.decoder.stats().clone(),
@@ -888,6 +991,7 @@ async fn process_input(
                 };
                 events.send(event).await.map_err(|_| ())?;
                 apply_triggers(state, events, now, triggers).await?;
+                send_rhythm_triggers(events, rhythm_triggers).await?;
             }
         }
         Input::CameraFrame { capture_us, jpeg } => {
@@ -903,6 +1007,23 @@ async fn process_input(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+async fn clear_rhythm_press(state: &mut StreamState, events: &mpsc::Sender<Event>) -> Result<(), ()> {
+    if let Some(trigger) = &mut state.rhythm_trigger {
+        send_rhythm_triggers(events, trigger.release_all()).await?;
+    }
+    Ok(())
+}
+
+async fn send_rhythm_triggers(
+    events: &mpsc::Sender<Event>,
+    triggers: Vec<(Side, bool, u32)>,
+) -> Result<(), ()> {
+    for (side, pressed, t_ms) in triggers {
+        events.send(Event::RhythmTrigger { side, pressed, t_ms }).await.map_err(|_| ())?;
     }
     Ok(())
 }
@@ -970,7 +1091,7 @@ async fn step_game_at(
     if game.is_finished() {
         state.game = None;
         if let Some(meta) = state.game_meta.take() {
-            save_error = save_finished(&state.db, &meta.trials, &mut outs).await;
+            save_error = save_finished(&state.db, &meta.trials, meta.recording.csv(), &mut outs).await;
         }
     }
     send_game_outputs(events, outs).await?;
@@ -1172,8 +1293,8 @@ mod tests {
             ([18000, 8000, 24000, 10000], 15u8, Some(0.7)),
             ([0, 4000, 0, 6000], 15, Some(0.0)),
             ([4000, 0, 6000, 0], 15, Some(1.0)),
-            ([1000, 1000, 1500, 1500], 15, Some(0.5)),
-            ([1000, 1000, 1500, 1400], 15, None),
+            ([150, 150, 150, 150], 15, Some(0.5)),
+            ([150, 150, 150, 140], 15, None),
             ([18000, 8000, 24000, 10000], 7, None),
         ];
         for (i, (raw, valid_mask, expected_share)) in cases.into_iter().enumerate() {
@@ -1449,8 +1570,7 @@ mod tests {
 
         // 左側 42 kg（FL 18 + RL 24）、右側 18 kg（FR 8 + RR 10），左佔比 0.7
         let step_raw = [18000, 8000, 24000, 10000];
-        let bytes: Vec<_> = [2000u32, 2050, 2100]
-            .into_iter()
+        let bytes: Vec<_> = (2000u32..=2300).step_by(100)
             .enumerate()
             .flat_map(|(i, ms)| {
                 encode(&SensorFrame {
@@ -1467,7 +1587,7 @@ mod tests {
             .send(Input::Serial { recv_us: 0, bytes })
             .await
             .unwrap();
-        for _ in 0..3 {
+        for _ in 0..4 {
             assert!(matches!(
                 handle.events.recv().await,
                 Some(Event::Sensor { .. })
@@ -1478,7 +1598,7 @@ mod tests {
             Some(Event::Trigger {
                 side: Side::Left,
                 pressed: true,
-                t_ms: 2100
+                t_ms: 2300
             })
         );
 
@@ -1492,7 +1612,7 @@ mod tests {
             Some(Event::Trigger {
                 side: Side::Left,
                 pressed: false,
-                t_ms: 2100
+                t_ms: 2300
             })
         );
 
@@ -1630,7 +1750,7 @@ mod tests {
         let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
         for (idx, (name, expected_q, has_kps)) in [
             ("full_body.jpg", PoseQuality::Valid, true),
-            ("occluded.jpg", PoseQuality::Valid, true),
+            ("occluded.jpg", PoseQuality::UpperBody, true),
             ("empty.jpg", PoseQuality::NoPerson, false),
         ]
         .into_iter()
@@ -1860,7 +1980,7 @@ mod tests {
     #[tokio::test]
     async fn start_game_rejects_an_unknown_user_id() {
         let (mut handle, _) = test_core("sqlite::memory:".into()).await;
-        let Command::StartGame { difficulty, format, trials, duration_ms, answer_ms, .. } = start_cmd(Some(2), Some(1000)) else {
+        let Command::StartGame { difficulty, format, trials, duration_ms, answer_ms, .. } = start_cmd(Some(2), Some(2000)) else {
             unreachable!()
         };
         let command = Command::StartGame { user_id: "K99".into(), difficulty, format, trials, duration_ms, answer_ms };
@@ -1906,14 +2026,14 @@ mod tests {
         };
         // 之前只有提前結束的場次：這場完成的仍算第一場，提前結束的自己不拿徽章。
         let (trials, mut aborted) = finished("K01", SessionStatus::Aborted);
-        assert_eq!(save_finished(&db, &trials, &mut aborted).await, None);
+        assert_eq!(save_finished(&db, &trials, None, &mut aborted).await, None);
         assert!(badges(&aborted).is_empty());
         let (mut trials, mut first) = finished("K01", SessionStatus::Completed);
         trials[0].session_id = "S0".into();
         if let GameOutput::SessionResult(result) = &mut first[0] {
             result.session_id = "S0".into();
         }
-        assert_eq!(save_finished(&db, &trials, &mut first).await, None);
+        assert_eq!(save_finished(&db, &trials, None, &mut first).await, None);
         assert_eq!(badges(&first), ["GardenRookie"]);
         // 第二場完成的不再給。
         let (mut trials, mut second) = finished("K01", SessionStatus::Completed);
@@ -1921,7 +2041,7 @@ mod tests {
         if let GameOutput::SessionResult(result) = &mut second[0] {
             result.session_id = "S9".into();
         }
-        assert_eq!(save_finished(&db, &trials, &mut second).await, None);
+        assert_eq!(save_finished(&db, &trials, None, &mut second).await, None);
         assert!(badges(&second).is_empty());
         // 存進去的跟送出去的一致。
         let (stored, _) = store::get_session(&db, "S0").await.unwrap();
@@ -1932,7 +2052,7 @@ mod tests {
     async fn save_failure_reports_query_error_and_keeps_the_result() {
         let db = store::connect("sqlite::memory:", false).await.unwrap();
         let (trials, mut outs) = finished("K77", SessionStatus::Completed);
-        let error = save_finished(&db, &trials, &mut outs).await;
+        let error = save_finished(&db, &trials, None, &mut outs).await;
         assert!(matches!(error, Some(Event::QueryError { request, .. }) if request == "SaveSession"));
         // 沒存下來就不加徽章也不影響送出的結果；結果仍在，由呼叫端照常送出。
         assert!(matches!(&outs[0], GameOutput::SessionResult(result) if result.user_id == "K77" && result.badges.is_empty()));
@@ -1980,8 +2100,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_game_checks_all_five_preconditions_and_pedal_hold_state() {
-        // 條件 2、3、4（無姿態模型的核心）
+    async fn rhythm_saves_score_combo_and_treadle_csv_for_selected_user() {
+        let (mut handle, _) = test_core("sqlite::memory:".into()).await;
+        calibrate_all_four(&mut handle).await;
+        handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
+        assert!(matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, .. }));
+        assert_eq!(ask(&mut handle, Command::SetRhythmInput { enabled: true }).await, Event::RhythmInput { enabled: true });
+        let session_id = match ask(&mut handle, Command::StartRhythmSession { user_id: "K01".into() }).await {
+            Event::RhythmSessionStarted { session_id } => session_id,
+            event => panic!("expected rhythm session, got {event:?}"),
+        };
+
+        let frame = SensorFrame { raw: [1000, 2000, 3000, 4000], valid_mask: 15, ..FRAME };
+        handle.inputs.send(Input::Serial { recv_us: 0, bytes: encode(&frame).to_vec() }).await.unwrap();
+        assert!(matches!(handle.events.recv().await, Some(Event::Sensor { .. })));
+        let saved = match ask(&mut handle, Command::FinishRhythmSession {
+            session_id: session_id.clone(),
+            summary: RhythmSummary {
+                elapsed_ms: 4200,
+                left_hits: 2,
+                right_hits: 1,
+                misses: 5,
+                best_streak: 2,
+                closed: false,
+            },
+        }).await {
+            Event::RhythmSessionFinished { result } => result,
+            event => panic!("expected saved rhythm session, got {event:?}"),
+        };
+        assert_eq!(saved.session_id, session_id);
+        assert_eq!(saved.score, Some(300));
+        assert_eq!(saved.best_streak, 2);
+        assert_eq!(saved.status, SessionStatus::Completed);
+        assert_eq!(saved.duration_ms, Some(4200));
+        assert_eq!(ask(&mut handle, Command::QuerySessions {
+            user_id: "K01".into(),
+            from_ms: None,
+            to_ms: None,
+            difficulty: Some(Difficulty::Infinite),
+            format: Some(Format::Endless),
+        }).await, Event::Sessions { items: vec![saved.clone()] });
+        assert_eq!(ask(&mut handle, Command::GetSession { session_id: session_id.clone() }).await,
+            Event::SessionDetail { result: saved, trials: vec![] });
+        assert!(matches!(ask(&mut handle, Command::GetSessionRecording { session_id }).await,
+            Event::SessionRecording { csv: Some(csv), .. }
+            if csv.contains(",1000,2000,3000,4000,1.00000,2.00000,3.00000,4.00000,")
+                && csv.contains(",unavailable,,")
+                && csv.lines().next().unwrap().ends_with(",session_score,best_combo")
+                && csv.lines().last().unwrap().ends_with(",300,2")));
+    }
+
+    #[tokio::test]
+    async fn start_game_checks_treadle_and_calibration_with_or_without_camera() {
+        // 踏板連線與校正檢查使用無姿態模型的核心。
         let (mut no_pose, _) = test_core("sqlite::memory:".into()).await;
         // 沒有遊戲時送暫停 → 沒有進行中的遊戲
         no_pose.commands.send(Command::PauseGame).await.unwrap();
@@ -1994,7 +2165,7 @@ mod tests {
         assert!(matches!(no_pose.events.recv().await, Some(Event::GameError { .. })));
 
         // 條件 2：踏板未連線
-        no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        no_pose.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert_eq!(
             no_pose.events.recv().await,
             Some(Event::GameError { error: "踏板未連線".into() })
@@ -2003,66 +2174,48 @@ mod tests {
         // 條件 3：已連線但尚未校正
         no_pose.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
         assert_eq!(no_pose.events.recv().await, Some(Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }));
-        no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        no_pose.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert_eq!(
             no_pose.events.recv().await,
             Some(Event::GameError { error: "尚未校正".into() })
         );
 
-        // 條件 4：已連線、已校正，但 pose_worker 為 None
         calibrate_all_four(&mut no_pose).await;
         let keepalive = encode(&SensorFrame { seq: 50, t_ms: [2000; 4], raw: [15000; 4], valid_mask: 15, ..FRAME });
         no_pose.inputs.send(Input::Serial { recv_us: 0, bytes: keepalive.to_vec() }).await.unwrap();
-        no_pose.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        no_pose.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
+        let session_id = match recv_non_sensor(&mut no_pose).await {
+            Event::GameState { session_id, phase: GamePhase::Prompt, .. } => session_id,
+            event => panic!("expected a game without a camera, got {event:?}"),
+        };
+        assert!(matches!(recv_non_sensor(&mut no_pose).await, Event::Prompt { .. }));
+        no_pose.inputs.send(Input::Serial { recv_us: 0, bytes: keepalive.to_vec() }).await.unwrap();
+        assert!(matches!(no_pose.events.recv().await, Some(Event::Sensor { .. })));
+        no_pose.commands.send(Command::EndGame).await.unwrap();
         loop {
-            match recv_non_sensor(&mut no_pose).await {
-                Event::Link { .. } => {}
-                other => {
-                    assert_eq!(other, Event::GameError { error: "姿態辨識無法使用".into() });
-                    break;
-                }
-            }
+            if matches!(recv_non_sensor(&mut no_pose).await, Event::SessionResult(_)) { break; }
         }
+        no_pose.commands.send(Command::GetSessionRecording { session_id: session_id.clone() }).await.unwrap();
+        let event = recv_non_sensor(&mut no_pose).await;
+        assert!(matches!(event, Event::SessionRecording { session_id: saved, csv: Some(ref csv) }
+            if saved == session_id && csv.contains(",15000,15000,15000,15000,") && csv.contains(",unavailable,,")));
 
-        // 條件 5 與條件 1（載入真實姿態模型的核心）
+        // 遊戲也可以在有鏡頭但未偵測到人的情況下開始。
         let mut handle = pose_core("yolo11n-pose.onnx").await;
         calibrate_all_four(&mut handle).await;
         handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
         assert_eq!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) });
-
-        // 條件 5：送 empty.jpg（NoPerson），最近 1 秒內沒有 Valid Pose → 未偵測到人
         let dir = repo_file("tools").join("testdata/pose");
         let empty_jpg = std::fs::read(dir.join("empty.jpg")).unwrap();
         handle.inputs.send(Input::CameraFrame { capture_us: 1000, jpeg: empty_jpg }).await.unwrap();
         loop {
-            match handle.events.recv().await.unwrap() {
-                Event::Pose { quality: PoseQuality::NoPerson, .. } => break,
-                _ => {}
-            }
-        }
-        handle.inputs.send(Input::Serial { recv_us: 0, bytes: keepalive.to_vec() }).await.unwrap();
-        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
-        loop {
-            match recv_non_sensor(&mut handle).await {
-                Event::Link { .. } => {}
-                other => {
-                    assert_eq!(other, Event::GameError { error: "未偵測到人".into() });
-                    break;
-                }
-            }
-        }
-
-        // 先把左腳踩住，再送 full_body.jpg 取得 Valid Pose 後開局：應停在 WaitCenter (trial_index=0)，且重複開局回「遊戲進行中」
-        let full_jpg = std::fs::read(dir.join("full_body.jpg")).unwrap();
-        handle.inputs.send(Input::CameraFrame { capture_us: 2000, jpeg: full_jpg }).await.unwrap();
-        loop {
-            if matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {
+            if matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::NoPerson, .. }) {
                 break;
             }
         }
-        let press_left: Vec<_> = (0..6u16)
+        let press_left: Vec<_> = (0..7u16)
             .flat_map(|i| {
-                let ms = 3000 + u32::from(i) * 25;
+                let ms = 3000 + u32::from(i) * 100;
                 encode(&SensorFrame {
                     seq: 80 + i,
                     t_ms: [ms, ms + 1, ms + 2, ms + 3],
@@ -2079,14 +2232,14 @@ mod tests {
             }
         }
 
-        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        handle.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert!(matches!(
             recv_non_sensor(&mut handle).await,
             Event::GameState { phase: GamePhase::WaitCenter, trial_index: 0, .. }
         ));
 
         // 條件 1：遊戲進行中重複送 StartGame
-        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        handle.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert_eq!(
             recv_non_sensor(&mut handle).await,
             Event::GameError { error: "遊戲進行中".into() }
@@ -2138,7 +2291,7 @@ mod tests {
             let bytes: Vec<_> = (0..n)
                 .flat_map(|_| {
                     *seq = seq.wrapping_add(1);
-                    *board_ms = board_ms.wrapping_add(25);
+                    *board_ms = board_ms.wrapping_add(100);
                     let ms = *board_ms;
                     encode(&SensorFrame {
                         seq: *seq,
@@ -2160,7 +2313,7 @@ mod tests {
         };
 
         send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(None), 2).await;
-        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        handle.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
 
         // 第 1 題出題：GameState(Prompt, 1) -> Prompt(1)
         assert!(matches!(
@@ -2168,12 +2321,12 @@ mod tests {
             Event::GameState { phase: GamePhase::Prompt, trial_index: 1, trials: Some(2), .. }
         ));
         let target1 = match recv_non_sensor(&mut handle).await {
-            Event::Prompt { trial_index: 1, target, answer_ms: 1000, .. } => target,
+            Event::Prompt { trial_index: 1, target, answer_ms: 2000, .. } => target,
             other => panic!("expected Prompt 1, got {other:?}"),
         };
 
         // 踩下目標側並放開：Trigger(true) -> Shot(hit: true) -> TrialResult(1) -> GameState(Feedback) -> Trigger(false)
-        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(Some(target1)), 6).await;
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(Some(target1)), 7).await;
         assert!(matches!(
             recv_non_sensor(&mut handle).await,
             Event::Trigger { side, pressed: true, .. } if side == target1
@@ -2240,7 +2393,7 @@ mod tests {
             Event::Prompt { trial_index: 2, target, .. } if target == target2
         ));
 
-        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(Some(target2)), 6).await;
+        send_burst(handle.inputs.clone(), &mut seq, &mut board_ms, raw_for(Some(target2)), 7).await;
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::Trigger { pressed: true, .. }));
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::Shot { trial_index: 2, hit: true, .. }));
         assert!(matches!(
@@ -2325,7 +2478,7 @@ mod tests {
         while !matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {}
         handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
         while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }) {}
-        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        handle.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
         cam_task.abort();
     }
@@ -2339,8 +2492,8 @@ mod tests {
         handle.inputs.send(Input::Link { connected: true, source: Source::Simulated }).await.unwrap();
         while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state: LinkState::Connected, source: Some(Source::Simulated) }) {}
 
-        let press_left: Vec<_> = (0..6u16)
-            .flat_map(|i| encode(&SensorFrame { seq: 90 + i, t_ms: [3000 + u32::from(i) * 25; 4], raw: [18000, 8000, 24000, 10000], valid_mask: 15, ..FRAME }))
+        let press_left: Vec<_> = (0..7u16)
+            .flat_map(|i| encode(&SensorFrame { seq: 90 + i, t_ms: [3000 + u32::from(i) * 100; 4], raw: [18000, 8000, 24000, 10000], valid_mask: 15, ..FRAME }))
             .collect();
         handle.inputs.send(Input::Serial { recv_us: 0, bytes: press_left }).await.unwrap();
         while !matches!(recv_non_sensor(&mut handle).await, Event::Trigger { side: Side::Left, pressed: true, .. }) {}
@@ -2349,7 +2502,7 @@ mod tests {
             handle.inputs.send(Input::Link { connected, source: Source::Simulated }).await.unwrap();
             while !matches!(recv_non_sensor(&mut handle).await, Event::Link { state, .. } if state == expected) {}
         }
-        handle.commands.send(start_cmd(Some(2), Some(1000))).await.unwrap();
+        handle.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::GameState { phase: GamePhase::Prompt, trial_index: 1, .. }));
         assert!(matches!(recv_non_sensor(&mut handle).await, Event::Prompt { trial_index: 1, .. }));
         cam_task.abort();
@@ -2401,13 +2554,14 @@ mod tests {
                 user_id: "K01".into(), difficulty: Difficulty::Basic, format: Format::Trials,
                 trials: Some(2), duration_ms: None, answer_ms: None,
             }).unwrap();
-            let (mut game, _) = GameSession::start("S23".into(), config, 23, 0, 0, (true, false));
+            let (mut game, _) = GameSession::start("S23".into(), config, 23, 0, (true, false));
             if let Some(input) = pause { game.step(0, input); }
             let mut state = StreamState::new(None, None, db.clone());
             state.game = Some(game);
             state.game_meta = Some(GameMeta {
                 started_at_ms: 1700000000000, source: Source::Simulated,
                 calibration_version: None, trials: vec![],
+                recording: recording::SessionRecording::new(Instant::now()),
             });
             let mut calibration = CalibrationState { db: db.clone(), current: None, active: None };
             let (_, mut inputs) = mpsc::channel(1);
@@ -2441,7 +2595,7 @@ mod tests {
             user_id: "K01".into(), difficulty: Difficulty::Basic, format: Format::Timed,
             trials: None, duration_ms: Some(30000), answer_ms: None,
         }).unwrap();
-        let (game, initial) = GameSession::start("S24".into(), config, 24, 0, 0, (false, false));
+        let (game, initial) = GameSession::start("S24".into(), config, 24, 0, (false, false));
         let target = initial.iter().find_map(|out| match out {
             GameOutput::Prompt { target, .. } => Some(*target),
             _ => None,
@@ -2451,6 +2605,7 @@ mod tests {
         state.game_meta = Some(GameMeta {
             started_at_ms: 1700000000000, source: Source::Simulated,
             calibration_version: None, trials: vec![],
+            recording: recording::SessionRecording::new(Instant::now()),
         });
         let mut calibration = CalibrationState { db, current: None, active: None };
         let (_, mut inputs) = mpsc::channel(1);
@@ -2463,9 +2618,8 @@ mod tests {
             Event::GameState { phase: GamePhase::Paused, trial_index: 1, remaining_ms, resumable: true, .. } => remaining_ms,
             event => panic!("{event:?}"),
         };
-        // 模擬確認框等待 20 秒，持續有有效姿態，不能記漏擊或消耗局長。
+        // 模擬確認框等待 20 秒，不能記漏擊或消耗局長。
         for ms in (500..=20000).step_by(500) {
-            step_game_at(&mut state, &events, ms, GameInput::Pose(PoseQuality::Valid)).await.unwrap();
             step_game_at(&mut state, &events, ms, GameInput::Timeout).await.unwrap();
         }
         assert!(rx.try_recv().is_err());
@@ -2479,7 +2633,6 @@ mod tests {
         assert!(matches!(rx.recv().await.unwrap(), Event::Prompt {
             trial_index: 1, target: resumed_target, answer_ms: 6000, ..
         } if resumed_target == target));
-        step_game_at(&mut state, &events, 25999, GameInput::Pose(PoseQuality::Valid)).await.unwrap();
         step_game_at(&mut state, &events, 25999, GameInput::Timeout).await.unwrap();
         assert!(rx.try_recv().is_err());
         assert!(state.game_meta.as_ref().unwrap().trials.is_empty());

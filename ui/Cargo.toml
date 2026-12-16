@@ -3,13 +3,17 @@ name = "ui"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["torch"]
+torch = ["main/torch"]
+
 [build-dependencies]
 tauri-build = "2"
 
 [dependencies]
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-main = { path = "../main" }
+main = { path = "../main", default-features = false }
 nokhwa = { version = "0.10", default-features = false, features = ["input-native"] }
 serde = { version = "1", features = ["derive"] }
 serialport = { version = "4", default-features = false }

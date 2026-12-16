@@ -21,9 +21,14 @@ const BADGE_DEFS = [
 
 const SIDE_LABELS = { Left: "左側", Right: "右側" };
 const SOURCE_LABELS = { Simulated: "模擬", Device: "實機" };
-const ABORT_LABELS = { Manual: "手動結束" };
+const ABORT_LABELS = { Manual: "手動結束", AppClosed: "關閉程式" };
 
 export function initResult(app) {
+  const guardianOnly = document.querySelectorAll("[data-guardian-only]");
+  const rhythmOnly = document.querySelectorAll("[data-rhythm-only]");
+  const scoreLabelEl = document.querySelector("#res-score-label");
+  const missesLabelEl = document.querySelector("#res-misses-label");
+  const rhythmHitsEl = document.querySelector("#res-rhythm-hits");
   const statusEl = document.querySelector("#res-status-text");
   const settingsEl = document.querySelector("#res-settings-text");
   const hitsEl = document.querySelector("#res-hits");
@@ -41,11 +46,13 @@ export function initResult(app) {
   const playAgainBtn = document.querySelector("#res-play-again");
   const goHomeBtn = document.querySelector("#res-go-home");
   const goHistoryBtn = document.querySelector("#res-go-history");
+  const saveRecordingBtn = document.querySelector("#res-save-recording");
   const goLeaderboardBtn = document.querySelector("#res-go-leaderboard");
   const bestEl = document.querySelector("#res-best-text");
   const goalHintEl = document.querySelector("#res-goal-hint");
   const goalWrap = document.querySelector("#res-goal-badges");
   let goalBadge = null;
+  let recordingRequest = null;
 
   function renderGoalBadges() {
     goalWrap.textContent = "";
@@ -91,7 +98,17 @@ export function initResult(app) {
     errorEl.hidden = true;
     if (!res) return;
 
-    if (res.status === "Completed") {
+    const infinite = res.format === "Endless";
+    for (const el of guardianOnly) el.hidden = infinite;
+    for (const el of rhythmOnly) el.hidden = !infinite;
+    scoreLabelEl.textContent = infinite ? "本局分數" : "本局得分（命中）";
+    missesLabelEl.textContent = infinite ? "漏接光球" : "漏擊題數";
+    rhythmHitsEl.textContent = String(res.hits);
+    if (infinite) {
+      statusEl.textContent = res.status === "Completed"
+        ? "漏接 5 顆，遊戲結束"
+        : "提前結束";
+    } else if (res.status === "Completed") {
       statusEl.textContent = `場次狀態：正常完成（共完成 ${res.questions} 題）`;
     } else {
       const reason = res.abort_reason ? (ABORT_LABELS[res.abort_reason] ?? res.abort_reason) : "—";
@@ -106,7 +123,12 @@ export function initResult(app) {
     const ansSec = Number((res.answer_ms / 1000).toFixed(1));
     settingsEl.textContent = `難度：${diffText}｜局長：${fmtText}｜作答秒數：${ansSec} 秒｜資料來源：${SOURCE_LABELS[res.source] ?? "—"}｜校正版本：${res.calibration_version === null ? "—" : `v${res.calibration_version}`}`;
 
-    hitsEl.textContent = String(res.hits);
+    if (infinite) {
+      const seconds = Number((res.duration_ms / 1000).toFixed(1));
+      settingsEl.textContent = ["無限模式", seconds + " 秒", SOURCE_LABELS[res.source], "校正 v" + res.calibration_version].join(" ｜ ");
+    }
+
+    hitsEl.textContent = String(res.score ?? res.hits);
     firstTryEl.textContent = String(res.first_try);
     missesEl.textContent = String(res.misses);
     leftHitsEl.textContent = String(res.left_hits);
@@ -114,6 +136,8 @@ export function initResult(app) {
     bestStreakEl.textContent = String(res.best_streak);
     rtLeftEl.textContent = formatRt(res.rt_left_ms, res.rt_left_n);
     rtRightEl.textContent = formatRt(res.rt_right_ms, res.rt_right_n);
+
+    if (infinite) return;
 
     const earned = new Set(res.badges ?? []);
     if (earned.size === 0) {
@@ -181,10 +205,34 @@ export function initResult(app) {
 
   playAgainBtn.addEventListener("click", async () => {
     errorEl.hidden = true;
+    const res = app.state.lastSessionResult;
+    if (res?.format === "Endless") {
+      app.state.config.userId = res.user_id;
+      app.state.config.difficulty = "Infinite";
+      app.renderStatusBar();
+      app.goTo("rhythm");
+      return;
+    }
     try {
       await app.sendCommand(app.buildStartCommand());
     } catch (error) {
       errorEl.textContent = error instanceof Error ? error.message : String(error);
+      errorEl.hidden = false;
+    }
+  });
+
+  saveRecordingBtn.addEventListener("click", async () => {
+    const sessionId = app.state.lastSessionResult?.session_id;
+    if (!sessionId || recordingRequest !== null) return;
+    errorEl.hidden = true;
+    saveRecordingBtn.disabled = true;
+    recordingRequest = sessionId;
+    try {
+      await app.sendCommand({ type: "GetSessionRecording", session_id: sessionId });
+    } catch (error) {
+      recordingRequest = null;
+      saveRecordingBtn.disabled = false;
+      errorEl.textContent = String(error);
       errorEl.hidden = false;
     }
   });
@@ -219,6 +267,31 @@ export function initResult(app) {
     } else if (ev.type === "QueryError" && ["GetPersonalBest", "GetGoalBadge", "SetGoalBadge"].includes(ev.request)) {
       if (ev.request === "GetPersonalBest") bestEl.textContent = `無法取得比較資料：${ev.error}`;
       else goalHintEl.textContent = ev.error;
+    }
+    if (ev.type === "SessionRecording" && ev.session_id === recordingRequest) {
+      recordingRequest = null;
+      saveRecordingBtn.disabled = false;
+      if (app.state.page !== "result" || res?.session_id !== ev.session_id) return;
+      if (!ev.csv) {
+        errorEl.textContent = "這場沒有可匯出的量測資料。";
+        errorEl.hidden = false;
+        return;
+      }
+      const url = URL.createObjectURL(new Blob(["\uFEFF", ev.csv], { type: "text/csv;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `踏板量測-${ev.session_id}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } else if (ev.type === "QueryError" && ev.request === "GetSessionRecording" && recordingRequest !== null) {
+      recordingRequest = null;
+      saveRecordingBtn.disabled = false;
+      if (app.state.page === "result") {
+        errorEl.textContent = `無法讀取量測資料：${ev.error}`;
+        errorEl.hidden = false;
+      }
     }
     if (ev.type === "GameError" && app.state.page === "result") {
       errorEl.textContent = ev.error;

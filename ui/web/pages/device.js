@@ -1,16 +1,10 @@
-import { drawPose, packetIntegrity, readPoseColors } from "../shared.js";
+import { drawPose, enableCameraEnlarge, packetIntegrity, POSE_LABELS, readPoseColors } from "../shared.js";
 
-const POSE_FRESH_MS = 1000;
 const LINK_LABELS = {
   NeverConnected: "未連線",
   Connected: "已連線",
   Stale: "資料逾時",
   Disconnected: "中斷",
-};
-const POSE_LABELS = {
-  Valid: "偵測到人",
-  NoPerson: "未偵測到",
-  LowConfidence: "偵測到人",
 };
 
 export function initDevice(app) {
@@ -31,6 +25,7 @@ export function initDevice(app) {
   const lampRightState = document.querySelector("#dev-lamp-right-state");
   const camCaption = document.querySelector("#dev-cam-caption");
   const camStage = document.querySelector("#dev-cam-stage");
+  const enlargeCamera = enableCameraEnlarge(camStage);
   const camIdle = document.querySelector("#dev-cam-idle");
   const camImg = document.querySelector("#dev-cam-photo");
   const canvas = document.querySelector("#dev-pose-canvas");
@@ -58,10 +53,8 @@ export function initDevice(app) {
   }
 
   function updateStartButton() {
-    const poseOk =
-      app.state.lastPose?.quality === "Valid" &&
-      performance.now() - app.state.lastPoseAtMs <= POSE_FRESH_MS;
-    startBtn.disabled = !(app.state.linkState === "Connected" && poseOk);
+    startBtn.disabled = app.state.linkState !== "Connected";
+    startBtn.textContent = app.state.config.difficulty === "Infinite" ? "進入無限模式" : "開始光球守護";
   }
 
   function renderSensorAndLink() {
@@ -98,8 +91,9 @@ export function initDevice(app) {
 
     integrityEl.textContent = packetIntegrity(sensor?.stats);
 
-    const leftOn = connected && app.state.pressed.Left;
-    const rightOn = connected && app.state.pressed.Right;
+    const pressed = app.state.config.difficulty === "Infinite" ? app.state.rhythmPressed : app.state.pressed;
+    const leftOn = connected && pressed.Left;
+    const rightOn = connected && pressed.Right;
     lampLeft.classList.toggle("sun", leftOn);
     lampRight.classList.toggle("sun", rightOn);
     lampLeftState.textContent = leftOn ? "踩下" : "放開";
@@ -142,6 +136,10 @@ export function initDevice(app) {
   goCalBtn.addEventListener("click", () => app.goTo("calibration"));
   startBtn.addEventListener("click", async () => {
     if (startBtn.disabled) return;
+    if (app.state.config.difficulty === "Infinite") {
+      app.goTo("rhythm");
+      return;
+    }
     try {
       const cmd = app.buildStartCommand();
       awaitingStart = true;
@@ -158,11 +156,12 @@ export function initDevice(app) {
   app.onCameraPreview((base64Jpeg) => {
     camImg.src = `data:image/jpeg;base64,${base64Jpeg}`;
     camStage.hidden = false;
+    enlargeCamera.disabled = false;
     camIdle.hidden = true;
   });
 
   app.onCoreEvent((ev) => {
-    if (ev.type === "Sensor" || ev.type === "Link" || ev.type === "Trigger") {
+    if (ev.type === "Sensor" || ev.type === "Link" || ev.type === "Trigger" || ev.type === "RhythmTrigger") {
       renderSensorAndLink();
     } else if (ev.type === "Pose" || ev.type === "DeviceStatus") {
       renderCameraCaption();

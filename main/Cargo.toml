@@ -3,6 +3,10 @@ name = "main"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["torch"]
+torch = ["dep:tch"]
+
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "copy-dylibs", "api-31"] }
@@ -16,7 +20,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-rustls"] }
 
 [target.'cfg(windows)'.dependencies]
-tch = { version = "=0.21.0", git = "https://github.com/LaurentMazare/tch-rs", rev = "4ce37281a5c41ee1ba3e94e1bc515dec20ac08a6" }
+tch = { version = "=0.21.0", git = "https://github.com/LaurentMazare/tch-rs", rev = "4ce37281a5c41ee1ba3e94e1bc515dec20ac08a6", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["tls-native"] }
 
 [dev-dependencies]

@@ -1,5 +1,5 @@
 import { inferenceText } from "./settings.js";
-import { drawPose, packetIntegrity, readPoseColors } from "../shared.js";
+import { drawPose, enableCameraEnlarge, packetIntegrity, POSE_LABELS, readPoseColors } from "../shared.js";
 
 const RATE_WINDOW_MS = 1000;
 const REFRESH_MS = 500;
@@ -12,11 +12,10 @@ const LINK_LABELS = {
   Stale: "資料逾時",
   Disconnected: "中斷",
 };
-const POSE_LABELS = { Valid: "偵測到人", NoPerson: "未偵測到", LowConfidence: "偵測到人" };
 const GAME_NOTES = { Paused: "遊戲已暫停", AnomalyPaused: "遊戲因異常暫停" };
-// 髖、膝、踝：COCO 索引，左在前、右在後。
+// 肩、髖、膝、踝：COCO 索引，左在前、右在後。
 const JOINT_ROWS = [
-  ["左髖", 11], ["右髖", 12], ["左膝", 13], ["右膝", 14], ["左踝", 15], ["右踝", 16],
+  ["左肩", 5], ["右肩", 6], ["左髖", 11], ["右髖", 12], ["左膝", 13], ["右膝", 14], ["左踝", 15], ["右踝", 16],
 ];
 
 export function initPro(app) {
@@ -39,6 +38,7 @@ export function initPro(app) {
   inference.className = "small";
   camCaption.after(inference);
   const camStage = $("cam-stage");
+  const enlargeCamera = enableCameraEnlarge(camStage);
   const camIdle = $("cam-idle");
   const camImg = $("cam-photo");
   const canvas = $("pose-canvas");
@@ -65,9 +65,10 @@ export function initPro(app) {
 
   function fitCamera() {
     if (app.state.page !== "pro" || window.innerWidth < 1000) return;
+    const figure = camStage.closest("figure");
+    if (!figure) return;
     const column = camStage.closest(".stack");
     const gap = parseFloat(getComputedStyle(column).gap);
-    const figure = camStage.closest("figure");
     const bottomSpace = parseFloat(getComputedStyle(document.body).paddingBottom)
       + parseFloat(getComputedStyle(column.closest(".screen")).paddingBottom) + 2;
     const height = window.innerHeight - figure.getBoundingClientRect().top - bottomSpace
@@ -131,7 +132,9 @@ export function initPro(app) {
     poseQuality.textContent = pose ? (POSE_LABELS[pose.quality] ?? pose.quality) : "—";
     poseBody.textContent = "";
     for (const [name, index] of JOINT_ROWS) {
-      const point = pose?.keypoints?.[index] ?? null;
+      const point = pose?.quality === "UpperBody" && index >= 13
+        ? null
+        : (pose?.keypoints?.[index] ?? null);
       const tr = document.createElement("tr");
       const visible = point && point[2] >= CONF_THRESHOLD;
       const cells = [name, visible ? Math.round(point[0]) : "—", visible ? Math.round(point[1]) : "—", point ? point[2].toFixed(2) : "—"];
@@ -165,6 +168,7 @@ export function initPro(app) {
   app.onCameraPreview((base64Jpeg) => {
     camImg.src = `data:image/jpeg;base64,${base64Jpeg}`;
     camStage.hidden = false;
+    enlargeCamera.disabled = false;
     camIdle.hidden = true;
     fitCamera();
   });
