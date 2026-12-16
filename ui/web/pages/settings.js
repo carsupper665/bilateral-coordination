@@ -1,22 +1,21 @@
 const STATUS_REFRESH_MS = 1000;
-const PROVIDER_LABELS = { tch: "PyTorch（GPU）", CPU: "ONNX Runtime（CPU）" };
 
 export function inferenceText(state, full = false) {
   const s = state.deviceStatus;
-  const provider = PROVIDER_LABELS[s?.pose_provider] ?? s?.pose_provider ?? "—";
   if (!full) {
+    const provider = s?.pose_provider === "tch" ? "GPU（tch）" : (s?.pose_provider ?? "—");
     const note = s?.pose_provider_error ? "（GPU 無法使用，原因見設定頁）" : "";
     const error = s?.pose_error ? "・推論異常，原因見設定頁" : "";
     return `推論：${provider}${note}・每幀 ${state.lastPose?.infer_ms ?? "—"} ms${error}`;
   }
-  return `推論：${provider}${s?.pose_provider_error ? `（${s.pose_provider_error}）` : ""}・每幀 ${state.lastPose?.infer_ms ?? "—"} ms${s?.pose_error ? `・${s.pose_error}` : ""}`;
+  return `推論：${s?.pose_provider ?? "—"}${s?.pose_provider_error ? `（${s.pose_provider_error}）` : ""}・每幀 ${state.lastPose?.infer_ms ?? "—"} ms${s?.pose_error ? `・${s.pose_error}` : ""}`;
 }
 
 export function initSettings(app) {
   const form = document.querySelector("#settings-form");
   const $ = (id) => document.querySelector(`#settings-${id}`);
   form.elements.POSE_PROVIDER.replaceChildren(
-    new Option("自動", "auto"), new Option("GPU（PyTorch）", "tch"), new Option("CPU（ONNX Runtime）", "cpu"),
+    new Option("自動", "auto"), new Option("GPU（tch）", "tch"), new Option("CPU（ort）", "cpu"),
   );
   const invoke = (name, args) => {
     const fn = window.__TAURI__?.core?.invoke;

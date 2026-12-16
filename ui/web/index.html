@@ -103,13 +103,10 @@
           <p class="small">金鑰維持由 .env 提供，不顯示、不存入設定檔。</p><p id="settings-ai-effective" class="small"></p>
         </div>
         <details class="box stack"><summary>進階設定</summary>
-          <label class="field-label">推論引擎（重開後生效）<select name="POSE_PROVIDER"><option value="auto">自動</option><option value="tch">GPU（PyTorch）</option><option value="cpu">CPU（ONNX Runtime）</option></select></label>
+          <label class="field-label">推論引擎（重開後生效）<select name="POSE_PROVIDER"><option value="auto">自動</option><option value="tch">GPU（tch）</option><option value="cpu">CPU（ort）</option></select></label>
           <label class="field-label">額外 DLL 路徑，每行一個（重開後生效）<textarea name="DLL_PATHS" rows="4"></textarea></label>
           <p id="settings-engine-effective" class="small"></p><p id="settings-inference" class="small"></p>
         </details>
-        <div class="box stack"><h3>使用技術</h3>
-          <p class="small">姿態辨識使用 YOLO11n-pose 模型：GPU 以 PyTorch（libtorch 2.8）執行，CPU 以 ONNX Runtime 執行。</p>
-        </div>
         </div>
         </div>
         <div class="row"><button type="submit" class="action primary">儲存設定</button><span id="settings-message" role="status"></span></div>
