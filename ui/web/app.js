@@ -93,7 +93,7 @@ function renderStatusBar() {
     statusMode.hidden = true;
   }
 
-  statusLink.textContent = `踏板：${LINK_LABELS[state.linkState] ?? state.linkState}`;
+  statusLink.textContent = `按壓板：${LINK_LABELS[state.linkState] ?? state.linkState}`;
   statusLink.classList.toggle("error", state.linkState === "Disconnected" || state.linkState === "Stale");
 
   statusSource.textContent = `資料來源：${SOURCE_LABELS[state.source] ?? "—"}`;

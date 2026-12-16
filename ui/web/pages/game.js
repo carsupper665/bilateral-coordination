@@ -1,6 +1,6 @@
 const GRID_CELLS = 8;
 const ANOMALY_LABELS = {
-  Disconnected: "踏板斷線",
+  Disconnected: "按壓板斷線",
   Stale: "資料逾時",
 };
 
@@ -131,7 +131,7 @@ export function initGame(app) {
 
     answerBar.style.width = "100%";
     answerAnim = { startAt: performance.now(), durationMs: ev.answer_ms, running: true };
-    setFeedback("neutral", "踩住比較近的那一側，維持 0.3 秒。");
+    setFeedback("neutral", "用手按住比較近的那一側，維持 0.3 秒。");
     ensureRaf();
   }
 
@@ -206,8 +206,8 @@ export function initGame(app) {
       if (ev.phase === "WaitCenter") {
         clearLanes();
         answerBar.style.width = "100%";
-        lineText.textContent = "回到中間";
-        setFeedback("neutral", "回到中間");
+        lineText.textContent = "先放開";
+        setFeedback("neutral", "先放開");
       } else {
         lineText.textContent = "防線";
       }
@@ -257,7 +257,7 @@ export function initGame(app) {
         }
         setFeedback("perfect", "方向正確！", true);
       } else {
-        setFeedback("regret", "回到中間，再試一次");
+        setFeedback("regret", "先放開，再試一次");
       }
     } else if (ev.type === "TrialResult") {
       if (ev.session_id === sessionId) app.state.trialResults.push(ev);

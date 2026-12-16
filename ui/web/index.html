@@ -24,7 +24,7 @@
         <select id="status-staff" aria-label="目前登入者"><option value="">登入者：—</option></select>
         <span id="status-user" class="status-pill" hidden></span>
         <span id="status-mode" class="status-pill" hidden></span>
-        <span id="status-link" class="status-pill">踏板：未連線</span>
+        <span id="status-link" class="status-pill">按壓板：未連線</span>
         <span id="status-camera" class="status-pill">攝影機：等待畫面</span>
         <span id="status-source" class="status-pill">資料來源：模擬</span>
       </div>
@@ -79,11 +79,11 @@
     <section class="screen" data-screen="settings" hidden>
       <form id="settings-form" class="stack">
         <h2>設定</h2><p id="settings-debug" class="small"></p>
-        <p class="small">環境變數優先於儲存設定；下方「目前生效」顯示本次啟動的設定。踏板選擇與鏡像可即時生效，其他項目需重開 App。</p>
+        <p class="small">環境變數優先於儲存設定；下方「目前生效」顯示本次啟動的設定。按壓板選擇與鏡像可即時生效，其他項目需重開 App。</p>
         <div class="stack settings-columns">
         <div class="stack">
         <div class="box stack"><h3>輸入來源</h3>
-          <label class="field-label">踏板來源（儲存後即時生效）<select name="SERIAL_MODE"><option value="auto">實機：自動偵測</option><option value="port">實機：指定埠</option><option value="off">模擬：TCP 假板子</option></select></label>
+          <label class="field-label">按壓板來源（儲存後即時生效）<select name="SERIAL_MODE"><option value="auto">實機：自動偵測</option><option value="port">實機：指定埠</option><option value="off">模擬：TCP 假板子</option></select></label>
           <div class="row"><label class="field-label" hidden>指定埠<select name="SERIAL_PORT" id="settings-ports"><option value="">請重新整理序列埠</option></select></label><button id="settings-refresh" type="button" class="action">重新整理序列埠</button></div>
           <label class="field-label">TCP 位址（重開後生效）<input name="TCP_ADDRESS" required></label>
           <p id="settings-input-effective" class="small"></p><p id="settings-serial" class="small" aria-live="polite"></p>
@@ -116,7 +116,7 @@
     <section class="screen" data-screen="device" hidden>
       <div class="split">
         <div class="stack">
-          <h2>設備檢查與試踩</h2>
+          <h2>設備檢查與試按</h2>
           <div class="pairs">
             <div class="metric"><span>FL（左前）</span><strong id="dev-kg-fl">—</strong></div>
             <div class="metric"><span>FR（右前）</span><strong id="dev-kg-fr">—</strong></div>
@@ -125,26 +125,26 @@
           </div>
           <div class="box stack">
             <div class="row spread">
-              <span>左右承重比例</span>
+              <span>左右受力比例</span>
               <strong id="dev-balance-text">—</strong>
             </div>
-            <div class="balance-bar" aria-label="左右承重比例條">
+            <div class="balance-bar" aria-label="左右受力比例條">
               <span id="dev-balance-left" style="width:0%"></span>
               <span id="dev-balance-right" style="width:0%"></span>
             </div>
           </div>
           <div class="pairs">
-            <div class="metric"><span>踏板連線</span><strong id="dev-link-state">未連線</strong></div>
+            <div class="metric"><span>按壓板連線</span><strong id="dev-link-state">未連線</strong></div>
             <div class="metric"><span>封包完整率</span><strong id="dev-packet-rate">—</strong></div>
           </div>
-          <div class="row"><span id="dev-serial-status" class="small">踏板來源：—</span><button type="button" id="dev-open-settings" class="action">到設定頁</button></div>
+          <div class="row"><span id="dev-serial-status" class="small">按壓板來源：—</span><button type="button" id="dev-open-settings" class="action">到設定頁</button></div>
           <div class="pairs">
             <div class="box" id="dev-lamp-left">
-              <span class="small">左腳試踩（不計分）</span>
+              <span class="small">左（試按，不計分）</span>
               <strong id="dev-lamp-left-state" class="lamp-state">放開</strong>
             </div>
             <div class="box" id="dev-lamp-right">
-              <span class="small">右腳試踩（不計分）</span>
+              <span class="small">右（試按，不計分）</span>
               <strong id="dev-lamp-right-state" class="lamp-state">放開</strong>
             </div>
           </div>
@@ -176,7 +176,7 @@
         </div>
         <div class="box stack">
           <h3>操作步驟</h3>
-          <p class="small">1. 請先確認踏板上完全空載，按下「空載歸零」取得四路零點。</p>
+          <p class="small">1. 請先確認按壓板上完全空載，按下「空載歸零」取得四路零點。</p>
           <p class="small">2. 輸入已知砝碼重量（公斤），將砝碼平穩放在單一荷重元正上方，按下該通道校正按鈕，待收樣完成後再移動砝碼。</p>
         </div>
         <div class="split">
@@ -223,23 +223,23 @@
         <h2>遊玩手冊</h2>
         <div class="box stack">
           <h3>開始前</h3>
-          <p>在首頁選擇使用者代號和模式，再到設備檢查確認踏板連線。完成歸零與四路校正後，左右試踩各一次。</p>
+          <p>在首頁選擇使用者代號和模式，再到設備檢查確認按壓板連線。完成歸零與四路校正後，用手在左、右兩側各試按一次。</p>
         </div>
         <div class="pairs">
           <div class="box stack">
             <h3>初階與進階</h3>
-            <p>找出較靠近的殭屍，踩住同側踏板約 0.3 秒。初階有提示，進階靠畫面位置判斷。</p>
+            <p>找出較靠近的殭屍，用手按住同側約 0.3 秒。初階有提示，進階靠畫面位置判斷。</p>
             <p class="small">可選 10 題或 30 秒。</p>
           </div>
           <div class="box stack">
             <h3>無限模式</h3>
-            <p>光球進入金色區時，踩住同側踏板約 0.3 秒，接到後放開。每顆 100 分，漏接 5 顆結算。</p>
+            <p>光球進入金色區時，用手按住同側約 0.3 秒，接到後放開。每顆 100 分，漏接 5 顆結算。</p>
             <p class="small">也可按「結束」提早結算。</p>
           </div>
         </div>
         <div class="box stack">
           <h3>查看成績</h3>
-          <p>在「歷史」選擇代號並查詢，點選一局查看分數和最高連擊，或匯出踏板量測 CSV。</p>
+          <p>在「歷史」選擇代號並查詢，點選一局查看分數和最高連擊，或匯出按壓量測 CSV。</p>
         </div>
         <div class="row">
           <button type="button" id="manual-home" class="action primary">回首頁選模式</button>
@@ -270,10 +270,10 @@
         </div>
 
         <div class="garden stack">
-          <p class="sky">踩住 0.3 秒，把最近的殭屍送回入口</p>
+          <p class="sky">用手按住 0.3 秒，把最近的殭屍送回入口</p>
           <div class="sides">
-            <span class="side-label"><img src="assets/foot-left.svg" class="side-icon" alt="">左腳</span>
-            <span class="side-label"><img src="assets/foot-right.svg" class="side-icon" alt="">右腳</span>
+            <span>左</span>
+            <span>右</span>
           </div>
           <div class="lanes">
             <div id="game-lane-left" class="lane" aria-label="左側小徑"></div>
@@ -303,7 +303,7 @@
         <div class="stack">
           <h3>練習已自動暫停</h3>
           <p id="game-anomaly-reason" class="error">異常原因：設備異常</p>
-          <p>請找陪同者協助確認踏板連線與鏡頭位置。</p>
+          <p>請找陪同者協助確認按壓板連線與鏡頭位置。</p>
           <div class="row">
             <button type="button" id="game-anomaly-resume" class="action primary" hidden>確認續玩</button>
             <button type="button" id="game-anomaly-end" class="action">結束練習</button>
@@ -326,7 +326,7 @@
             <button type="button" id="rhythm-retry" class="action primary" hidden>重試儲存</button>
           </div>
         </div>
-        <p class="small">光球剛進金色區就踩住同側約 0.3 秒，接住後放開。漏接 5 顆結算。</p>
+        <p class="small">光球剛進金色區就用手按住同側約 0.3 秒，接住後放開。漏接 5 顆結算。</p>
         <div class="rhythm-stats" role="group" aria-label="節奏模式計分">
           <div><span>已玩</span><strong id="rhythm-time">0:00</strong></div>
           <div><span>得分</span><strong id="rhythm-score">0</strong></div>
@@ -337,14 +337,14 @@
         <div class="rhythm-board" role="group" aria-label="光球下落區">
           <div class="rhythm-lane" id="rhythm-left">
             <div class="rhythm-hit-band" aria-hidden="true"></div>
-            <div class="rhythm-receptor"><img src="assets/foot-left.svg" alt="">左腳</div>
+            <div class="rhythm-receptor">左</div>
           </div>
           <div class="rhythm-lane" id="rhythm-right">
             <div class="rhythm-hit-band" aria-hidden="true"></div>
-            <div class="rhythm-receptor"><img src="assets/foot-right.svg" alt="">右腳</div>
+            <div class="rhythm-receptor">右</div>
           </div>
         </div>
-        <p id="rhythm-feedback" class="rhythm-feedback" role="status">踏板連線並校正後即可開始</p>
+        <p id="rhythm-feedback" class="rhythm-feedback" role="status">按壓板連線並校正後即可開始</p>
       </div>
     </section>
 
@@ -365,10 +365,10 @@
             </div>
             <div class="box stack">
               <div class="row spread">
-                <span>左右承重比例</span>
+                <span>左右受力比例</span>
                 <strong id="pro-balance-text">—</strong>
               </div>
-              <div class="balance-bar" aria-label="左右承重比例條">
+              <div class="balance-bar" aria-label="左右受力比例條">
                 <span id="pro-balance-left" style="width:0%"></span>
                 <span id="pro-balance-right" style="width:0%"></span>
               </div>
@@ -486,7 +486,7 @@
             </div>
             <label class="field-label" for="ai-question">
               問題
-              <textarea id="ai-question" rows="3">請整理這兩次的命中題數、首次選對和左右反應時間，並指出缺少的資料</textarea>
+              <textarea id="ai-question" rows="3">請整理所選場次的主要表現、來源場次和資料限制。不同模式請用各自的指標。</textarea>
             </label>
             <button type="button" id="ai-generate" class="action primary">產生摘要</button>
             <div id="ai-pending" class="stack" hidden>
@@ -510,7 +510,7 @@
             <div class="box stack">
               <h3>引用</h3>
               <table class="pose-table">
-                <thead><tr><th>指標</th><th>數值</th><th>單位</th><th>來源場次</th><th>完成題數</th></tr></thead>
+                <thead><tr><th>指標</th><th>數值</th><th>單位</th><th>來源場次</th><th>場次完成量</th></tr></thead>
                 <tbody id="ai-facts"></tbody>
               </table>
             </div>
@@ -626,7 +626,7 @@
                 <th>題號</th>
                 <th>目標側</th>
                 <th>左右距離</th>
-                <th>第一次踩</th>
+                <th>第一次按壓</th>
                 <th>首次選對</th>
                 <th>命中</th>
                 <th>錯誤次數</th>

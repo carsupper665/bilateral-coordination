@@ -4,7 +4,7 @@
 use crate::{
     agent::{self, Fact, Scope},
     llm::LlmClient,
-    store, Error,
+    store, Error, Format,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -277,7 +277,9 @@ async fn setting_numbers(db: &SqlitePool, staff_id: &str, user_id: &str, ids: &[
         if s.user_id != user_id { return Err(format!("場次 {} 不屬於指定使用者", s.session_id).into()); }
         numbers.extend(s.trials.map(|v| (f64::from(v), TRIALS_KEYWORDS)));
         numbers.extend(s.duration_ms.map(|v| (f64::from(v), DURATION_KEYWORDS)));
-        numbers.push((f64::from(s.answer_ms), ANSWER_KEYWORDS));
+        if s.format != Format::Endless {
+            numbers.push((f64::from(s.answer_ms), ANSWER_KEYWORDS));
+        }
         numbers.extend(s.calibration_version.map(|v| (v as f64, VERSION_KEYWORDS)));
     }
     Ok(numbers)

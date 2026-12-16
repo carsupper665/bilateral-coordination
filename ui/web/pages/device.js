@@ -40,7 +40,7 @@ export function initDevice(app) {
   const listen = window.__TAURI__?.event?.listen;
   if (listen) listen("serial-status", ({ payload: s }) => {
     document.querySelector("#dev-serial-status").textContent =
-      s.mode === "off" ? "踏板來源：模擬（TCP）" : `踏板來源：實機 ${s.port ?? "自動偵測"}（${s.error ?? ({ connected: "已連線", searching: "搜尋中", retrying: "重試中" }[s.state] ?? "—")}）`;
+      s.mode === "off" ? "按壓板來源：模擬（TCP）" : `按壓板來源：實機 ${s.port ?? "自動偵測"}（${s.error ?? ({ connected: "已連線", searching: "搜尋中", retrying: "重試中" }[s.state] ?? "—")}）`;
   }).catch((e) => { document.querySelector("#dev-serial-status").textContent = String(e); });
 
   function refreshPalette() {
@@ -96,8 +96,8 @@ export function initDevice(app) {
     const rightOn = connected && pressed.Right;
     lampLeft.classList.toggle("sun", leftOn);
     lampRight.classList.toggle("sun", rightOn);
-    lampLeftState.textContent = leftOn ? "踩下" : "放開";
-    lampRightState.textContent = rightOn ? "踩下" : "放開";
+    lampLeftState.textContent = leftOn ? "按下" : "放開";
+    lampRightState.textContent = rightOn ? "按下" : "放開";
     updateStartButton();
   }
 
@@ -121,7 +121,7 @@ export function initDevice(app) {
   tareBtn.addEventListener("click", async () => {
     tareBaseVersion = app.state.calibrationStatus?.current?.version ?? 0;
     tareBtn.disabled = true;
-    tareMsg.textContent = "歸零收樣中，請保持踏板空載…";
+    tareMsg.textContent = "歸零收樣中，請保持按壓板空載…";
     tareMsg.className = "small";
     try {
       await app.sendCommand({ type: "Tare" });

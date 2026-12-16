@@ -139,8 +139,7 @@ button:not(:disabled) { cursor: pointer; }
 #lightball-guard-competition .camera-stage .camera-photo { border-radius: 0; }
 #lightball-guard-competition .pose-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #lightball-guard-competition .lamp-state { display: block; font-size: 20px; margin-top: 4px; }
-#lightball-guard-competition .side-label { display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
-#lightball-guard-competition .side-icon, #lightball-guard-competition .feedback-icon { width: 22px; height: 22px; vertical-align: middle; margin-left: 4px; }
+#lightball-guard-competition .feedback-icon { width: 22px; height: 22px; vertical-align: middle; margin-left: 4px; }
 #lightball-guard-competition .lightball { width: 22px; height: 22px; position: absolute; bottom: 4px; left: calc(50% - 11px); pointer-events: none; animation: lgc-fly 280ms ease-out forwards; }
 @keyframes lgc-fly { from { transform: translateY(0); opacity: 1; } to { transform: translateY(-210px); opacity: 0; } }
 @media (prefers-reduced-motion: reduce) {
@@ -155,7 +154,6 @@ button:not(:disabled) { cursor: pointer; }
 #lightball-guard-competition .pose-overlay { object-fit: contain; }
 #lightball-guard-competition [data-screen="game"] :is(.sky, .sides, .feedback) { font-size: clamp(17px,2.25vw,24px); }
 #lightball-guard-competition [data-screen="game"] :is(.clock, .combo) { font-size: clamp(16px,2vw,21px); }
-#lightball-guard-competition [data-screen="game"] .side-icon { width: 1.3em; height: 1.3em; }
 #lightball-guard-competition .serial-row select { flex: 1 1 160px; width: auto; }
 #lightball-guard-competition #dev-serial-status { font-weight: 400; }
 #lightball-guard-competition textarea { font: inherit; color: inherit; padding: 8px 10px; width: 100%; background: var(--paper); border: 1px solid var(--line); border-radius: 9px; resize: vertical; }
@@ -364,7 +362,6 @@ button:not(:disabled) { cursor: pointer; }
   color: #fff0ae;
   background: linear-gradient(#251535bb, transparent);
 }
-#lightball-guard-competition .rhythm-receptor img { width: 1.18em; height: 1.18em; }
 #lightball-guard-competition .rhythm-lane.is-pressed .rhythm-receptor {
   background: #ffe47f;
   color: #2f1e32;

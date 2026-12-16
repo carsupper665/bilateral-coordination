@@ -722,7 +722,7 @@ async fn handle_command(
             } else if state.rhythm_recording.is_some() {
                 Some("請先結束本局無限模式")
             } else if state.link.state() != LinkState::Connected {
-                Some("踏板未連線")
+                Some("按壓板未連線")
             } else if !ready_cal {
                 Some("尚未校正")
             } else {
@@ -737,7 +737,7 @@ async fn handle_command(
             }
             let Some(source) = state.source else {
                 events
-                    .send(Event::GameError { error: "踏板未連線".into() })
+                    .send(Event::GameError { error: "按壓板未連線".into() })
                     .await
                     .map_err(|_| ())?;
                 return Ok(());
@@ -839,9 +839,9 @@ async fn begin_rhythm(
         return Err("找不到這個使用者代號".into());
     }
     if state.link.state() != LinkState::Connected || state.rhythm_trigger.is_none() {
-        return Err("請先連線並開啟無限模式的踏板判定".into());
+        return Err("請先連線並開啟無限模式的按壓判定".into());
     }
-    let source = state.source.ok_or("踏板未連線")?;
+    let source = state.source.ok_or("按壓板未連線")?;
     let calibration = calibration.current.as_ref().filter(|c| {
         c.offset.iter().all(Option::is_some) && c.scale.iter().all(Option::is_some)
     }).ok_or("請先完成四路荷重元校正")?;
@@ -1858,7 +1858,7 @@ mod tests {
         }
 
         for json in [
-            r#"{"type":"GameError","error":"踏板未連線"}"#,
+            r#"{"type":"GameError","error":"按壓板未連線"}"#,
             r#"{"type":"GameState","session_id":"S1700000000000","phase":"Prompt","trial_index":1,"trials":10,"score":0,"streak":0,"remaining_ms":null,"pause_reason":null,"resumable":false}"#,
             r#"{"type":"GameState","session_id":"S1700000000000","phase":"AnomalyPaused","trial_index":2,"trials":null,"score":1,"streak":1,"remaining_ms":24500,"pause_reason":"Disconnected","resumable":false}"#,
             r#"{"type":"Prompt","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"highlight":true,"answer_ms":6000}"#,
@@ -2164,11 +2164,11 @@ mod tests {
         no_pose.commands.send(start_cmd(Some(3), None)).await.unwrap();
         assert!(matches!(no_pose.events.recv().await, Some(Event::GameError { .. })));
 
-        // 條件 2：踏板未連線
+        // 條件 2：按壓板未連線
         no_pose.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert_eq!(
             no_pose.events.recv().await,
-            Some(Event::GameError { error: "踏板未連線".into() })
+            Some(Event::GameError { error: "按壓板未連線".into() })
         );
 
         // 條件 3：已連線但尚未校正
