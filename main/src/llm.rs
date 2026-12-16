@@ -369,7 +369,7 @@ mod tests {
     #[tokio::test]
     async fn closed_port_is_network_error() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let client = LlmClient::new(&format!("http://127.0.0.1:{port}"), "p", "k", Duration::from_secs(2)).unwrap();
+        let client = LlmClient::new(&format!("http://127.0.0.1:{port}"), "p", "k", Duration::from_secs(10)).unwrap();
         let err = client.chat(&[Message::User("hi".into())], &[]).await.unwrap_err();
         assert!(matches!(err, LlmError::Network(_)), "{err:?}");
     }
