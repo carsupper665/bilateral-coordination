@@ -722,7 +722,7 @@ async fn handle_command(
             } else if state.rhythm_recording.is_some() {
                 Some("請先結束本局無限模式")
             } else if state.link.state() != LinkState::Connected {
-                Some("踏板未連線")
+                Some("按壓板未連線")
             } else if !ready_cal {
                 Some("尚未校正")
             } else {
@@ -737,7 +737,7 @@ async fn handle_command(
             }
             let Some(source) = state.source else {
                 events
-                    .send(Event::GameError { error: "踏板未連線".into() })
+                    .send(Event::GameError { error: "按壓板未連線".into() })
                     .await
                     .map_err(|_| ())?;
                 return Ok(());
@@ -839,9 +839,9 @@ async fn begin_rhythm(
         return Err("找不到這個使用者代號".into());
     }
     if state.link.state() != LinkState::Connected || state.rhythm_trigger.is_none() {
-        return Err("請先連線並開啟無限模式的踏板判定".into());
+        return Err("請先連線並開啟無限模式的按壓板判定".into());
     }
-    let source = state.source.ok_or("踏板未連線")?;
+    let source = state.source.ok_or("按壓板未連線")?;
     let calibration = calibration.current.as_ref().filter(|c| {
         c.offset.iter().all(Option::is_some) && c.scale.iter().all(Option::is_some)
     }).ok_or("請先完成四路荷重元校正")?;
@@ -1858,7 +1858,7 @@ mod tests {
         }
 
         for json in [
-            r#"{"type":"GameError","error":"踏板未連線"}"#,
+            r#"{"type":"GameError","error":"按壓板未連線"}"#,
             r#"{"type":"GameState","session_id":"S1700000000000","phase":"Prompt","trial_index":1,"trials":10,"score":0,"streak":0,"remaining_ms":null,"pause_reason":null,"resumable":false}"#,
             r#"{"type":"GameState","session_id":"S1700000000000","phase":"AnomalyPaused","trial_index":2,"trials":null,"score":1,"streak":1,"remaining_ms":24500,"pause_reason":"Disconnected","resumable":false}"#,
             r#"{"type":"Prompt","session_id":"S1700000000000","trial_index":1,"target":"Left","left_dist":2,"right_dist":6,"highlight":true,"answer_ms":6000}"#,
@@ -2152,7 +2152,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_game_checks_treadle_and_calibration_with_or_without_camera() {
-        // 踏板連線與校正檢查使用無姿態模型的核心。
+        // 按壓板連線與校正檢查使用無姿態模型的核心。
         let (mut no_pose, _) = test_core("sqlite::memory:".into()).await;
         // 沒有遊戲時送暫停 → 沒有進行中的遊戲
         no_pose.commands.send(Command::PauseGame).await.unwrap();
@@ -2164,11 +2164,11 @@ mod tests {
         no_pose.commands.send(start_cmd(Some(3), None)).await.unwrap();
         assert!(matches!(no_pose.events.recv().await, Some(Event::GameError { .. })));
 
-        // 條件 2：踏板未連線
+        // 條件 2：按壓板未連線
         no_pose.commands.send(start_cmd(Some(2), Some(2000))).await.unwrap();
         assert_eq!(
             no_pose.events.recv().await,
-            Some(Event::GameError { error: "踏板未連線".into() })
+            Some(Event::GameError { error: "按壓板未連線".into() })
         );
 
         // 條件 3：已連線但尚未校正
@@ -2272,7 +2272,7 @@ mod tests {
             }
         });
 
-        // 等第一幀 Valid Pose 完成後再接上踏板並開局，避免等推論時踏板逾時變 Stale
+        // 等第一幀 Valid Pose 完成後再接上按壓板並開局，避免等推論時按壓板逾時變 Stale
         loop {
             if matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {
                 break;
@@ -2349,7 +2349,7 @@ mod tests {
             Event::Trigger { side, pressed: false, .. } if side == target1
         ));
 
-        // Feedback 1 秒期間定期送中立封包避免踏板逾時，直到第 2 題出題
+        // Feedback 1 秒期間定期送中立封包避免按壓板逾時，直到第 2 題出題
         let target2 = loop {
             tokio::select! {
                 ev = recv_non_sensor(&mut handle) => match ev {

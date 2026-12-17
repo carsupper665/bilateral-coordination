@@ -25,7 +25,7 @@
         <select id="status-staff" aria-label="目前登入者"><option value="">登入者：—</option></select>
         <span id="status-user" class="status-pill" hidden></span>
         <span id="status-mode" class="status-pill" hidden></span>
-        <span id="status-link" class="status-pill">踏板：未連線</span>
+        <span id="status-link" class="status-pill">按壓板：未連線</span>
         <span id="status-camera" class="status-pill">攝影機：等待畫面</span>
         <span id="status-source" class="status-pill">資料來源：模擬</span>
       </div>
@@ -80,11 +80,11 @@
     <section class="screen" data-screen="settings" hidden>
       <form id="settings-form" class="stack">
         <h2>設定</h2><p id="settings-debug" class="small"></p>
-        <p class="small">環境變數優先於儲存設定；下方「目前生效」顯示本次啟動的設定。踏板選擇與鏡像可即時生效，其他項目需重開 App。</p>
+        <p class="small">環境變數優先於儲存設定；下方「目前生效」顯示本次啟動的設定。按壓板選擇與鏡像可即時生效，其他項目需重開 App。</p>
         <div class="stack settings-columns">
         <div class="stack">
         <div class="box stack"><h3>輸入來源</h3>
-          <label class="field-label">踏板來源（儲存後即時生效）<select name="SERIAL_MODE"><option value="auto">實機：自動偵測</option><option value="port">實機：指定埠</option><option value="off">模擬：TCP 假板子</option></select></label>
+          <label class="field-label">按壓板來源（儲存後即時生效）<select name="SERIAL_MODE"><option value="auto">實機：自動偵測</option><option value="port">實機：指定埠</option><option value="off">模擬：TCP 假板子</option></select></label>
           <div class="row"><label class="field-label" hidden>指定埠<select name="SERIAL_PORT" id="settings-ports"><option value="">請重新整理序列埠</option></select></label><button id="settings-refresh" type="button" class="action">重新整理序列埠</button></div>
           <label class="field-label">TCP 位址（重開後生效）<input name="TCP_ADDRESS" required></label>
           <p id="settings-input-effective" class="small"></p><p id="settings-serial" class="small" aria-live="polite"></p>
@@ -135,10 +135,10 @@
             </div>
           </div>
           <div class="pairs">
-            <div class="metric"><span>踏板連線</span><strong id="dev-link-state">未連線</strong></div>
+            <div class="metric"><span>按壓板連線</span><strong id="dev-link-state">未連線</strong></div>
             <div class="metric"><span>封包完整率</span><strong id="dev-packet-rate">—</strong></div>
           </div>
-          <div class="row"><span id="dev-serial-status" class="small">踏板來源：—</span><button type="button" id="dev-open-settings" class="action">到設定頁</button></div>
+          <div class="row"><span id="dev-serial-status" class="small">按壓板來源：—</span><button type="button" id="dev-open-settings" class="action">到設定頁</button></div>
           <div class="pairs">
             <div class="box" id="dev-lamp-left">
               <span class="small">左手試按（不計分）</span>
@@ -177,7 +177,7 @@
         </div>
         <div class="box stack">
           <h3>操作步驟</h3>
-          <p class="small">1. 請先確認踏板上完全空載，按下「空載歸零」取得四路零點。</p>
+          <p class="small">1. 請先確認按壓板上完全空載，按下「空載歸零」取得四路零點。</p>
           <p class="small">2. 輸入已知砝碼重量（公斤），將砝碼平穩放在單一荷重元正上方，按下該通道校正按鈕，待收樣完成後再移動砝碼。</p>
         </div>
         <div class="split">
@@ -224,24 +224,24 @@
         <h2>遊玩手冊</h2>
         <div class="box stack">
           <h3>開始前</h3>
-          <p>在首頁選擇使用者代號和模式，再到設備檢查確認踏板連線。完成歸零與四路校正後，左右手各試按一次。</p>
+          <p>在首頁選擇使用者代號和模式，再到設備檢查確認按壓板連線。完成歸零與四路校正後，左右手各試按一次。</p>
         </div>
         <div class="pairs">
           <div class="box stack">
             <h3>初階與進階</h3>
-            <p>找出較靠近的殭屍，用同側的手按住踏板約 0.3 秒。初階有提示，進階靠畫面位置判斷。</p>
+            <p>找出較靠近的殭屍，用同側的手按住按壓板約 0.3 秒。初階有提示，進階靠畫面位置判斷。</p>
             <p class="small">可選 10 題或 30 秒。第一次按錯，放開換手還能接回連擊。第二次按錯或逾時，連擊歸零。倒數結束前都能再試。</p>
           </div>
           <div class="box stack">
             <h3>無限模式</h3>
-            <p>光球進入金色區時，用同側的手按住踏板約 0.3 秒，接到後放開。每顆 100 分，漏接 5 顆結算。</p>
+            <p>光球進入金色區時，用同側的手按住按壓板約 0.3 秒，接到後放開。每顆 100 分，漏接 5 顆結算。</p>
             <p class="small">太早按只會提醒。按錯邊時，光球和計時會停下來等你放開換手。再按錯或沒接到，算漏接一顆，連擊歸零。也可按「結束」提早結算。</p>
           </div>
         </div>
         <div class="box stack">
           <h3>查看成績</h3>
           <p>每次按對都加 1 連擊，累積按對 3 次就得到一顆星星。連擊中斷會保留集星進度，下一局重新集星。</p>
-          <p>在「歷史」選擇代號並查詢，點選一局查看分數和最高連擊，或匯出踏板量測 CSV。</p>
+          <p>在「歷史」選擇代號並查詢，點選一局查看分數和最高連擊，或匯出按壓板量測 CSV。</p>
         </div>
         <div class="row">
           <button type="button" id="manual-home" class="action primary">回首頁選模式</button>
@@ -293,7 +293,7 @@
         <div class="stack">
           <h3>練習已自動暫停</h3>
           <p id="game-anomaly-reason" class="error">異常原因：設備異常</p>
-          <p>請找陪同者協助確認踏板連線與鏡頭位置。</p>
+          <p>請找陪同者協助確認按壓板連線與鏡頭位置。</p>
           <div class="row">
             <button type="button" id="game-anomaly-resume" class="action primary" hidden>確認續玩</button>
             <button type="button" id="game-anomaly-end" class="action">結束練習</button>
@@ -327,7 +327,7 @@
         <div class="stage-hint">
           <div class="stage-message">
             <svg aria-hidden="true"><use href="#mascot"/></svg>
-            <span id="rhythm-feedback" role="status">踏板連線並校正後即可開始</span>
+            <span id="rhythm-feedback" role="status">按壓板連線並校正後即可開始</span>
           </div>
         </div>
       </div>
@@ -471,7 +471,7 @@
             </div>
             <label class="field-label" for="ai-question">
               問題
-              <textarea id="ai-question" rows="3">請整理這兩次的命中題數、首次選對和左右反應時間，並指出缺少的資料</textarea>
+              <textarea id="ai-question" rows="3">請整理所選場次的主要表現、來源場次和資料限制。不同模式請用各自的指標。</textarea>
             </label>
             <button type="button" id="ai-generate" class="action primary">產生摘要</button>
             <div id="ai-pending" class="stack" hidden>
@@ -495,7 +495,7 @@
             <div class="box stack">
               <h3>引用</h3>
               <table class="pose-table">
-                <thead><tr><th>指標</th><th>數值</th><th>單位</th><th>來源場次</th><th>完成題數</th></tr></thead>
+                <thead><tr><th>指標</th><th>數值</th><th>單位</th><th>來源場次</th><th>場次完成量</th></tr></thead>
                 <tbody id="ai-facts"></tbody>
               </table>
             </div>

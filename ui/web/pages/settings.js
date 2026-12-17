@@ -91,7 +91,7 @@ export function initSettings(app) {
     if ($("camera-source").value === "file" && !values.CAMERA_FILE.trim()) { message("請填寫 MJPEG 影片路徑", true); return; }
     try {
       await invoke("settings_save", { values });
-      message("已儲存。踏板選擇已套用；TCP 位址、鏡頭來源、AI 與進階設定需重開 App 才生效。");
+      message("已儲存。按壓板選擇已套用；TCP 位址、鏡頭來源、AI 與進階設定需重開 App 才生效。");
       await load();
     } catch (e) { message(String(e), true); }
   });

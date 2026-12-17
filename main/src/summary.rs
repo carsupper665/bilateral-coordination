@@ -4,7 +4,7 @@
 use crate::{
     agent::{self, Fact, Scope},
     llm::LlmClient,
-    store, Error,
+    store, Error, Format,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -258,7 +258,7 @@ fn unverified_numbers_in(text: &str, facts: &[Fact], extra: &[(f64, &[&str])], s
                     }
                 }
                 if valid && !start.checked_sub(1).is_some_and(|p| "上下這那同每第再又".contains(chars[p]))
-                    && chars.get(i).is_some_and(|c| "題次秒局場".contains(*c)) && !out.contains(&token) { out.push(token); }
+                    && chars.get(i).is_some_and(|c| "題次秒局場顆".contains(*c)) && !out.contains(&token) { out.push(token); }
                 continue;
             }
             if !chars[i].is_ascii_digit() { i += 1; continue; }
@@ -307,7 +307,15 @@ fn unverified_numbers_in(text: &str, facts: &[Fact], extra: &[(f64, &[&str])], s
             let mut labels: Vec<(usize, usize, Vec<f64>)> = Vec::new();
             for f in facts {
                 let name = f.name.split('（').next().unwrap_or(&f.name);
-                for label in [f.name.as_str(), name, name.trim_end_matches("變化"), name.trim_end_matches("題數")] {
+                // 無限模式的光球指標，AI 也會用其他模式的說法來寫。
+                let aliases: &[&str] = match name.trim_end_matches("變化") {
+                    "接住光球" => &["接住", "命中", "命中光球"],
+                    "漏接光球" => &["漏接", "漏擊", "未接住", "未接住光球"],
+                    "左側命中" if f.unit == "顆" => &["左側接住", "左側接住光球", "左側命中光球"],
+                    "右側命中" if f.unit == "顆" => &["右側接住", "右側接住光球", "右側命中光球"],
+                    _ => &[],
+                };
+                for label in [f.name.as_str(), name, name.trim_end_matches("變化"), name.trim_end_matches("題數")].into_iter().chain(aliases.iter().copied()) {
                     if let Some(pos) = prefix.rfind(label) {
                         labels.push((pos + label.len(), label.len(), if allowed(&f) || (!signed && direction.is_none() && label.contains("變化")) { value(f).into_iter().collect() } else { vec![] }));
                     }
@@ -325,8 +333,8 @@ fn unverified_numbers_in(text: &str, facts: &[Fact], extra: &[(f64, &[&str])], s
                     }
                 }
             }
-            // 設定標籤存在但沒有設定值時，也不能改用其他 fact 的數字。
-            for label in ["每局題數", "每局", "作答時間", "整局時間", "限時", "校正版本"] {
+            // 設定或指標標籤存在但沒有值時（無限模式不量首次選對與反應時間），也不能改用其他 fact 的數字。
+            for label in ["首次選對", "左側反應時間", "右側反應時間", "每局題數", "每局", "作答時間", "整局時間", "限時", "校正版本"] {
                 if let Some(pos) = prefix.rfind(label) {
                     if label != "每局" || prefix[pos + label.len()..].chars().all(char::is_whitespace) {
                         labels.push((pos + label.len(), label.len(), vec![]));
@@ -358,7 +366,9 @@ async fn setting_numbers(db: &SqlitePool, staff_id: &str, user_id: &str, ids: &[
         if s.user_id != user_id { return Err(format!("場次 {} 不屬於指定使用者", s.session_id).into()); }
         numbers.extend(s.trials.map(|v| (f64::from(v), TRIALS_KEYWORDS)));
         numbers.extend(s.duration_ms.map(|v| (f64::from(v), DURATION_KEYWORDS)));
-        numbers.push((f64::from(s.answer_ms), ANSWER_KEYWORDS));
+        if s.format != Format::Endless {
+            numbers.push((f64::from(s.answer_ms), ANSWER_KEYWORDS));
+        }
         numbers.extend(s.calibration_version.map(|v| (v as f64, VERSION_KEYWORDS)));
     }
     Ok(numbers)
@@ -865,6 +875,18 @@ mod tests {
         assert!(!draft.unverified_numbers.contains(&"0".into()));
         assert!(!draft.unverified_numbers.is_empty());
         assert_eq!(draft.unverified_numbers, check_numbers(&db, "T01", "K01", &draft.used_sessions, &draft.text, &draft.facts).await.unwrap());
+    }
+
+    #[test]
+    fn infinite_mode_metrics_do_not_verify_untracked_labels() {
+        let facts: Vec<Fact> = [("接住光球", 11.0), ("漏接光球", 5.0), ("左側命中", 6.0)].into_iter()
+            .map(|(name, value)| Fact { name: name.into(), unit: "顆".into(), ..fact(Some(value), 16) }).collect();
+        for text in ["接住光球 11 顆，漏接 5 顆，左側命中 6 顆", "未接住光球 5 顆", "未接住 5 顆", "命中 11 顆", "左側接住 6 顆", "左側接住光球 6 顆", "左側命中光球 6 顆", "漏擊 5 顆", "已結算 16 顆"] {
+            assert!(unverified_numbers(text, &facts).is_empty(), "{text}");
+        }
+        for (text, expected) in [("命中 5 顆", "5"), ("接住 5 顆", "5"), ("漏接 11 顆", "11"), ("未接住 11 顆", "11"), ("左側接住 11 顆", "11"), ("左側命中光球 11 顆", "11"), ("首次選對 5 題", "5"), ("首次選對題數為 11 題", "11"), ("左側反應時間 6 ms", "6"), ("右側反應時間 16 ms", "16"), ("漏接九顆", "九")] {
+            assert_eq!(unverified_numbers(text, &facts), [expected], "{text}");
+        }
     }
 
     #[test]

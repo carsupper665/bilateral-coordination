@@ -21,13 +21,14 @@ pub const ERR_TOO_MANY_ROUNDS: &str = "查詢步驟過多";
 pub const DEMO_QUESTION: &str = "請整理這兩次的命中題數、首次選對和左右反應時間，並指出缺少的資料";
 
 pub const SYSTEM_PROMPT: &str = "\
-你是兒童雙側協調踩踏系統的任務紀錄整理助理（本系統為篩檢與訓練輔助工具，非醫療器材）。請一律使用繁體中文（台灣用語）回答。\n\
+你是兒童雙側協調按壓訓練系統的任務紀錄整理助理（本系統為篩檢與訓練輔助工具，非醫療器材）。請一律使用繁體中文（台灣用語）回答。\n\
 規則：\n\
-1. 必須呼叫工具取得場次、指標、資料品質或歷史比較結果；所有數值與前後差異皆由工具計算，嚴禁自行計算、推估或編造工具未提供的數字。\n\
-2. 引用數值時須附單位、來源場次 ID 與完成題數；缺值（null）必須如實說明缺少該項資料，不可用 0 代替。\n\
+1. 請用「按壓」、「左側」與「右側」描述操作；感測器只記錄受力位置，不推斷使用了哪隻手或腳。必須呼叫工具取得場次、指標、資料品質或歷史比較結果；所有數值與前後差異皆由工具計算，嚴禁自行計算、推估或編造工具未提供的數字。\n\
+2. 引用數值時須附單位、來源場次 ID 與場次完成量；無限模式的 questions 表示已結算光球數（接住與漏接之和）。缺值（null）必須如實說明缺少該項資料，不可用 0 代替。\n\
 3. 不同遊戲設定（難度、局長、題數、整局時間、作答時間）的場次必須分開呈現，不可混算。\n\
 4. 若工具標出異常場次或資料限制，須清楚說明異常排除理由與限制。\n\
-5. 請使用純文字，不使用 markdown 標題、星號、連字號開頭清單或表格。僅整理任務紀錄，不得寫出醫療診斷、療效或治癒宣稱；診斷與訓練調整由專業人員判斷。";
+5. Endless／Infinite 一律稱為無限模式，依工具列出的光球、分數和連擊指標整理。首次選對及左右反應時間在此模式不適用，不寫成 0 或缺值。作答時間與固定題數也不適用。這些工具不提供攝影機節點，不能用左右命中分布推論關節晃動或不平衡。\n\
+6. 請使用純文字，不使用 markdown 標題、星號、連字號開頭清單或表格。僅整理任務紀錄，不得寫出醫療診斷、療效或治癒宣稱；診斷與訓練調整由專業人員判斷。";
 
 const METRIC_SPECS: [(&str, &str); 7] = [
     ("命中題數", "題"), ("首次選對", "題"), ("漏擊題數", "題"),
@@ -127,8 +128,8 @@ pub fn tools() -> Vec<ToolDef> {
         "session_ids": {"type": "array", "items": {"type": "string"}, "description": "指定場次 ID 清單"},
         "from_ms": {"type": "integer", "description": "起始開局時間（Unix 毫秒，含）"},
         "to_ms": {"type": "integer", "description": "結束開局時間（Unix 毫秒，含）"},
-        "difficulty": {"type": "string", "enum": ["Basic", "Advanced"], "description": "難度"},
-        "format": {"type": "string", "enum": ["Trials", "Timed"], "description": "局長模式"}
+        "difficulty": {"type": "string", "enum": ["Basic", "Advanced", "Infinite"], "description": "難度（Infinite 為無限模式）"},
+        "format": {"type": "string", "enum": ["Trials", "Timed", "Endless"], "description": "局長模式（Endless 為無限模式）"}
     });
     let ids_schema = || json!({
         "type": "object",
@@ -143,7 +144,7 @@ pub fn tools() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_metrics".into(),
-            description: "查詢指定場次的各項表現指標（命中、首次選對、漏擊、左右命中、左右反應時間），附單位、來源場次 ID 與完成題數".into(),
+            description: "依模式查詢指定場次的表現指標。初階和進階包含題目與反應時間，無限模式包含光球、分數與最高連擊。結果附單位及來源場次 ID。".into(),
             parameters: ids_schema(),
         },
         ToolDef {
@@ -177,33 +178,55 @@ pub fn anomaly_reason(session: &SessionResult) -> Option<String> {
     None
 }
 
-/// 提取單場 7 項指標與資料不足限制（完成題數 0 時所有指標皆為 null）。
+/// 提取單場適用的指標與資料限制。
 pub fn session_metrics(s: &SessionResult) -> (Vec<Fact>, Vec<String>) {
+    if s.format == Format::Endless {
+        let metrics = [
+            ("接住光球", "顆", Some(s.hits)),
+            ("漏接光球", "顆", Some(s.misses)),
+            ("左側命中", "顆", Some(s.left_hits)),
+            ("右側命中", "顆", Some(s.right_hits)),
+            ("分數", "分", s.score),
+            ("最高連擊", "次", Some(s.best_streak)),
+        ]
+        .into_iter()
+        .map(|(name, unit, value)| session_fact(s, name, unit, value.map(f64::from)))
+        .collect();
+        return (metrics, vec![
+            format!("場次 {} 為無限模式，首次選對與左右反應時間不適用", s.session_id),
+        ]);
+    }
+
     let mut limits = Vec::new();
     let values: [Option<f64>; 7] = if s.questions == 0 {
         limits.push(format!("場次 {} 完成題數為 0，無可計算指標", s.session_id));
         [None; 7]
     } else {
-        // 無限模式沒有量這三項，不能把固定寫入的 0 當成表現。
-        let endless = s.format == Format::Endless;
-        if endless {
-            limits.push(format!("場次 {} 為無限模式，不記錄首次選對與左右反應時間", s.session_id));
-        }
-        if !endless && s.rt_left_ms.is_none() {
+        if s.rt_left_ms.is_none() {
             limits.push(format!("場次 {} 無左側首次選對紀錄，缺少左側反應時間", s.session_id));
         }
-        if !endless && s.rt_right_ms.is_none() {
+        if s.rt_right_ms.is_none() {
             limits.push(format!("場次 {} 無右側首次選對紀錄，缺少右側反應時間", s.session_id));
         }
         [
-            Some(f64::from(s.hits)), (!endless).then(|| f64::from(s.first_try)), Some(f64::from(s.misses)),
+            Some(f64::from(s.hits)), Some(f64::from(s.first_try)), Some(f64::from(s.misses)),
             Some(f64::from(s.left_hits)), Some(f64::from(s.right_hits)), s.rt_left_ms, s.rt_right_ms,
         ]
     };
-    let facts = METRIC_SPECS.into_iter().zip(values).map(|((name, unit), value)| Fact {
-        name: name.into(), value, unit: unit.into(), session_id: s.session_id.clone(), questions: s.questions,
-    }).collect();
+    let facts = METRIC_SPECS.into_iter().zip(values)
+        .map(|((name, unit), value)| session_fact(s, name, unit, value))
+        .collect();
     (facts, limits)
+}
+
+fn session_fact(session: &SessionResult, name: &str, unit: &str, value: Option<f64>) -> Fact {
+    Fact {
+        name: name.into(),
+        value,
+        unit: unit.into(),
+        session_id: session.session_id.clone(),
+        questions: session.questions,
+    }
 }
 
 /// 組出對話起始訊息（系統提示＋使用者範圍與提問）。
@@ -409,13 +432,15 @@ fn parse_query_args(args: &Value) -> Result<SessionQueryArgs, ToolError> {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "Basic" => Some(Difficulty::Basic),
         Some(Value::String(s)) if s == "Advanced" => Some(Difficulty::Advanced),
-        _ => return Err(ToolError::InvalidArgs("difficulty 必須是 Basic 或 Advanced".into())),
+        Some(Value::String(s)) if s == "Infinite" => Some(Difficulty::Infinite),
+        _ => return Err(ToolError::InvalidArgs("difficulty 必須是 Basic、Advanced 或 Infinite".into())),
     };
     let format = match args.get("format") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if s == "Trials" => Some(Format::Trials),
         Some(Value::String(s)) if s == "Timed" => Some(Format::Timed),
-        _ => return Err(ToolError::InvalidArgs("format 必須是 Trials 或 Timed".into())),
+        Some(Value::String(s)) if s == "Endless" => Some(Format::Endless),
+        _ => return Err(ToolError::InvalidArgs("format 必須是 Trials、Timed 或 Endless".into())),
     };
     Ok(SessionQueryArgs {
         user_id, session_ids: parse_opt_ids(args)?,
@@ -491,7 +516,8 @@ async fn tool_query_sessions(
         json!({
             "session_id": s.session_id, "user_id": s.user_id, "started_at_ms": s.started_at_ms,
             "source": s.source, "difficulty": s.difficulty, "format": s.format,
-            "trials": s.trials, "duration_ms": s.duration_ms, "answer_ms": s.answer_ms,
+            "trials": s.trials, "duration_ms": s.duration_ms,
+            "answer_ms": (s.format != Format::Endless).then_some(s.answer_ms),
             "status": s.status, "abort_reason": s.abort_reason, "questions": s.questions,
             "is_anomaly": anomaly.is_some(), "anomaly_reason": anomaly,
         })
@@ -517,7 +543,7 @@ async fn tool_get_metrics(
             trace.record_fact(fact.clone());
         }
         json!({
-            "session_id": s.session_id, "questions": s.questions,
+            "session_id": s.session_id, "questions": s.questions, "format": s.format,
             "is_anomaly": anomaly.is_some(), "anomaly_reason": anomaly,
             "metrics": facts, "limits": missing,
         })
@@ -546,13 +572,13 @@ async fn tool_check_quality(
             "session_id": s.session_id, "status": s.status, "abort_reason": s.abort_reason,
             "source": s.source, "calibration_version": s.calibration_version,
             "questions": s.questions, "trials": s.trials, "duration_ms": s.duration_ms,
-            "is_anomaly": anomaly.is_some(), "anomaly_reason": anomaly, "limits": session_limits,
+            "format": s.format, "is_anomaly": anomaly.is_some(), "anomaly_reason": anomaly, "limits": session_limits,
         })
     }).collect();
     Ok(json!({"items": items}))
 }
 
-type SettingsKey = (Difficulty, Format, Option<u32>, Option<u32>, u32);
+type SettingsKey = (Difficulty, Format, Option<u32>, Option<u32>, Option<u32>);
 
 async fn tool_compare_history(
     pool: &SqlitePool, staff_id: &str, args: &Value, trace: &mut ToolTrace,
@@ -569,7 +595,14 @@ async fn tool_compare_history(
             excluded.push(json!({"session_id": s.session_id, "questions": s.questions, "reason": reason}));
             continue;
         }
-        let key = (s.difficulty, s.format, s.trials, s.duration_ms, s.answer_ms);
+        let endless = s.format == Format::Endless;
+        let key = (
+            s.difficulty,
+            s.format,
+            s.trials,
+            if endless { None } else { s.duration_ms },
+            (!endless).then_some(s.answer_ms),
+        );
         match groups.iter_mut().find(|(k, _)| *k == key) {
             Some((_, list)) => list.push(s),
             None => groups.push((key, vec![s])),
@@ -594,11 +627,12 @@ async fn tool_compare_history(
             session_entries.push(json!({
                 "session_id": s.session_id, "started_at_ms": s.started_at_ms,
                 "questions": s.questions, "metrics": facts,
+                "elapsed_ms": if s.format == Format::Endless { s.duration_ms } else { None },
             }));
             per_session_facts.push((s, facts));
         }
         if list.len() == 1 {
-            trace.record_limit(format!("場次 {} 在相同設定下僅 1 場有效紀錄，無前後場次可比較", list[0].session_id));
+            trace.record_limit(format!("本次選取範圍內，場次 {} 缺少相同設定的其他有效場次可比較", list[0].session_id));
         }
         let comparisons: Vec<_> = per_session_facts.windows(2).map(|pair| {
             let ((prev_s, prev_f), (curr_s, curr_f)) = (&pair[0], &pair[1]);
@@ -691,17 +725,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn infinite_mode_reports_first_try_as_missing_instead_of_zero() {
-        let trials = [mk_trial("R1", 1, Side::Left, true, true, Some(400))];
-        let mut s = summarize("R1".into(), &cfg("K01", Difficulty::Infinite, Format::Endless), SessionStatus::Completed, None, &trials);
-        (s.first_try, s.rt_left_ms) = (0, None);
-        let (facts, limits) = session_metrics(&s);
-        let values: Vec<_> = facts.iter().map(|f| f.value).collect();
-        assert_eq!(values, [Some(1.0), None, Some(0.0), Some(1.0), Some(0.0), None, None]);
-        assert_eq!(limits, ["場次 R1 為無限模式，不記錄首次選對與左右反應時間"]);
-    }
-
-    #[test]
     fn anomaly_detection_covers_aborted_and_under_half_trials() {
         let base = cfg("K01", Difficulty::Basic, Format::Trials);
         let four: Vec<_> = (1..=4).map(|i| mk_trial("S1", i, Side::Left, true, true, Some(400))).collect();
@@ -757,6 +780,51 @@ pub(crate) mod tests {
         assert_eq!(trace.facts.len(), 7);
         assert!(trace.facts.iter().all(|f| f.value.is_none() && f.questions == 0 && f.session_id == "SZ"));
         assert!(trace.limits.iter().any(|l| l.contains("SZ") && l.contains("完成題數為 0")));
+    }
+
+    #[tokio::test]
+    async fn infinite_metrics_use_recorded_score_and_skip_untracked_trial_metrics() {
+        let db = memory_db().await;
+        for (id, started, elapsed_ms, left_hits, right_hits, best_streak) in [
+            ("R_A", 1000, 25_432, 6, 5, 9),
+            ("R_B", 2000, 36_000, 9, 10, 12),
+        ] {
+            let record = crate::rhythm_record::RhythmRecording {
+                id: id.into(),
+                user_id: "K01".into(),
+                started_at_ms: started,
+                source: Source::Device,
+                calibration_version: 60,
+                samples: crate::recording::SessionRecording::new(tokio::time::Instant::now()),
+                finished: None,
+            };
+            let round = record.summarize(crate::RhythmSummary {
+                elapsed_ms, left_hits, right_hits, best_streak, misses: 5, closed: false,
+            }).unwrap();
+            store::save_session(&db, &round, &[], None).await.unwrap();
+        }
+        let mut trace = ToolTrace::default();
+        let metrics = execute_tool(&db, "T01", "get_metrics", &json!({"session_ids": ["R_A"]}), &mut trace)
+            .await.unwrap();
+        assert_eq!(metrics["items"][0]["questions"], 16);
+        let items: Vec<_> = trace.facts.iter().map(|fact| (fact.name.as_str(), fact.value, fact.unit.as_str())).collect();
+        assert_eq!(items, [
+            ("接住光球", Some(11.0), "顆"), ("漏接光球", Some(5.0), "顆"),
+            ("左側命中", Some(6.0), "顆"), ("右側命中", Some(5.0), "顆"),
+            ("分數", Some(1100.0), "分"), ("最高連擊", Some(9.0), "次"),
+        ]);
+        assert!(trace.limits[0].contains("不適用"));
+        let text = "接住光球 11 顆，漏接光球 5 顆，分數 1,100 分，最高連擊 9 次";
+        let flags = crate::summary::check_numbers(&db, "T01", "K01", &["R_A".into()], text, &trace.facts).await.unwrap();
+        assert!(flags.is_empty(), "{flags:?}");
+
+        let result = execute_tool(&db, "T01", "compare_history",
+            &json!({"user_id": "K01", "format": "Endless", "difficulty": "Infinite"}), &mut ToolTrace::default())
+            .await.unwrap();
+        assert_eq!(result["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(result["groups"][0]["sessions"][0]["elapsed_ms"], 25_432);
+        assert_eq!(result["groups"][0]["sessions"][1]["elapsed_ms"], 36_000);
+        assert_eq!(result["groups"][0]["comparisons"][0]["diffs"][4]["delta"], 800.0);
     }
 
     #[tokio::test]

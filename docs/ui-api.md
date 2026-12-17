@@ -51,7 +51,7 @@
 - **camera-preview**（由 `ui` 直接以 Tauri 事件 `"camera-preview"` 送出，非 `"core-event"`）每秒最多送 15 張，payload 為單張相機 JPEG 的標準 Base64 字串（不含 `data:image/jpeg;base64,` 前綴，不帶 `frame_id`，只供畫面即時顯示、不保存）。網頁以 `listen("camera-preview", ({ payload }) => …)` 接收後轉成 `data:image/jpeg;base64,${payload}` 顯示。
 - **serial-status**（由 `ui` 直接以 Tauri 事件 `"serial-status"` 送出，非 `"core-event"`）踏板序列埠的模式與狀態，有變就送一次；網頁送 `Ping` 或呼叫 `serial_set` 時也會補送目前狀態。`mode` 為 `"off"`／`"auto"`／`"port"`，`state` 為 `"off"`／`"searching"`／`"connected"`／`"retrying"`，`port`、`error` 沒有時為 `null`。範例：`{"mode":"auto","port":"COM5","state":"connected","error":null}`、`{"mode":"port","port":"COM5","state":"retrying","error":"COM5 開不了（找不到此序列埠）"}`。
 - **序列埠指令**（Tauri 指令，非 `send_command`；序列埠屬 `ui` 不屬核心）：`invoke("serial_list")` 回埠名陣列，例如 `["COM3","COM5"]`；`invoke("serial_set", { mode })` 切換模式，`mode` 為 `{"kind":"off","name":null}`、`{"kind":"auto","name":null}` 或 `{"kind":"port","name":"COM5"}`。預設模式：有設 `SERIAL_PORT` 用該埠；否則 `DEBUG=1` 為 `off`（用 TCP 假板子）；否則 `auto`。模式不是 `off` 時，TCP 假板子的資料不轉送。自動偵測每秒掃描所有埠，以 115200 開啟、1.5 秒內收到 3 包有效封包就選定；連上、斷開送 `Input::Link`，`source` 為 `Device`。
-- **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"踏板未連線"}`。
+- **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"按壓板未連線"}`。
 - **GameState** 遊戲狀態改變時送出。`phase` 為 `"WaitCenter" | "Prompt" | "Feedback" | "Paused" | "AnomalyPaused" | "Finished"`；`pause_reason` 為 `null | "Manual" | "Disconnected" | "Stale"`；`resumable` 代表目前送 `ResumeGame` 是否會被接受。
   - 光球守護的 `streak` 每次命中加 1。同題第一次踩錯只送 `Shot`，保留連擊，放開換腳命中仍加 1。第二次踩錯在 `Shot` 後立即加送 `GameState`（仍為 `Prompt`，連擊為 0），不重出題、不重設倒數。之後命中從 1 開始。單題逾時也歸零。
   - 暫停後重出原題會重置該題作答紀錄，連擊沿用暫停時的值。`SessionResult.best_streak` 記錄本局實際出現過的最高連擊。`SharpGuard` 仍只看連續首次選對。

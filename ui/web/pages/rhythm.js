@@ -131,16 +131,16 @@ export function initRhythm(app, audio) {
   function readiness() {
     if (!sessionId && !app.state.config.userId.trim()) return "請先回首頁選擇使用者代號。";
     if (app.state.gameActive) return "請先結束光球守護，再開始無限模式。";
-    if (app.state.linkState !== "Connected") return "請先到設備檢查連上踏板。";
+    if (app.state.linkState !== "Connected") return "請先到設備檢查連上按壓板。";
     const calibration = app.state.calibrationStatus?.current;
     if (!calibration?.offset?.every(Number.isFinite) || !calibration?.scale?.every(Number.isFinite)) {
       return "請先完成四路荷重元校正。";
     }
-    if (!app.state.rhythmInputReady) return inputError || "正在切換無限模式的踏板判定…";
-    if (!app.state.lastSensor?.kg?.every(Number.isFinite)) return "等待四路踏板讀值…";
+    if (!app.state.rhythmInputReady) return inputError || "正在切換無限模式的按壓板判定…";
+    if (!app.state.lastSensor?.kg?.every(Number.isFinite)) return "等待四路按壓板讀值…";
     const share = app.state.lastSensor.left_share;
     const isLoadingOneSide = Number.isFinite(share) && (share >= 0.65 || share <= 0.35);
-    if (isLoadingOneSide || app.state.rhythmPressed.Left || app.state.rhythmPressed.Right) return "請先放開兩側踏板。";
+    if (isLoadingOneSide || app.state.rhythmPressed.Left || app.state.rhythmPressed.Right) return "請先放開兩側按壓板。";
     return "";
   }
 
@@ -218,7 +218,7 @@ export function initRhythm(app, audio) {
 
   function save() {
     phase = "saving";
-    noteMessage = "正在儲存本局成績與踏板資料…";
+    noteMessage = "正在儲存本局成績與按壓板資料…";
     render(elapsed);
     renderControls();
     app.sendCommand({ type: "FinishRhythmSession", session_id: sessionId, summary }).catch(handleError);
@@ -295,7 +295,7 @@ export function initRhythm(app, audio) {
       wantsRhythmInput = enabled;
       inputError = "";
       app.sendCommand({ type: "SetRhythmInput", enabled }).catch(() => {
-        inputError = "無法切換踏板模式，請回設備檢查後再進入。";
+        inputError = "無法切換按壓板模式，請回設備檢查後再進入。";
         renderControls();
       });
     }

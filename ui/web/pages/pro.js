@@ -118,7 +118,7 @@ export function initPro(app) {
       balanceText.textContent = `左 ${Math.round(leftPct)}% ／ 右 ${100 - Math.round(leftPct)}%`;
     }
     linkError.hidden = connected;
-    linkError.textContent = `受力資料中斷：踏板${LINK_LABELS[app.state.linkState] ?? app.state.linkState}`;
+    linkError.textContent = `受力資料中斷：按壓板${LINK_LABELS[app.state.linkState] ?? app.state.linkState}`;
   }
 
   function renderPose() {

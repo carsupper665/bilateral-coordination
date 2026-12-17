@@ -1,7 +1,7 @@
 import { initStage } from "./stage.js";
 
 const ANOMALY_LABELS = {
-  Disconnected: "踏板斷線",
+  Disconnected: "按壓板斷線",
   Stale: "資料逾時",
 };
 

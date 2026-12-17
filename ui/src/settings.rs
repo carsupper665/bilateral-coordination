@@ -138,7 +138,7 @@ pub fn settings_save(
         "off" => crate::serial_input::ModeKind::Off,
         "auto" => crate::serial_input::ModeKind::Auto,
         "port" if !effective["SERIAL_PORT"].is_empty() => crate::serial_input::ModeKind::Port,
-        _ => return Err("請選擇踏板來源，指定埠時須填寫埠名".into()),
+        _ => return Err("請選擇按壓板來源，指定埠時須填寫埠名".into()),
     };
     if !matches!(
         effective["POSE_PROVIDER"].as_str(),

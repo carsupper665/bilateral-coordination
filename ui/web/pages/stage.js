@@ -90,7 +90,7 @@ export function initStage(app, mode, audio) {
   document.addEventListener("visibilitychange", sync);
   app.onCoreEvent(ev => {
     if (!playing || !visible()) return;
-    // 白線只反映重心移動，命中與放開仍以核心的踏板事件為準。
+    // 白線只反映重心移動，命中與放開仍以核心的按壓板事件為準。
     if (ev.type === "Sensor") {
       const share = ev.left_share;
       for (const [i, pad] of pads.entries()) {
@@ -143,7 +143,7 @@ export function initStage(app, mode, audio) {
     clearEffects();
     feedback();
     for (const [i, dist] of [ev.left_dist, ev.right_dist].entries()) {
-      // 腳下光圈的中心以 35 個設計像素為一格，距離 1 最靠近防線。
+      // 目標光圈的中心以 35 個設計像素為一格，距離 1 最靠近防線。
       const size = 1.18 - (dist - 1) * .067;
       const y = 581 - (dist - 1) * 35 - size * 60;
       positions[i] = { y, size };

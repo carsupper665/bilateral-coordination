@@ -280,7 +280,7 @@ export function initResult(app) {
       const url = URL.createObjectURL(new Blob(["\uFEFF", ev.csv], { type: "text/csv;charset=utf-8" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = `踏板量測-${ev.session_id}.csv`;
+      link.download = `按壓板量測-${ev.session_id}.csv`;
       document.body.appendChild(link);
       link.click();
       link.remove();

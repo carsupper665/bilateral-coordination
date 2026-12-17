@@ -1,7 +1,7 @@
 import { markdownToPlainText } from "../shared.js";
 
 // AI 摘要頁：選範圍 → 提問 → 看草稿 → 修改 → 確認。數值、引用、限制都照核心回的資料顯示。
-const DIFFICULTY_LABELS = { Basic: "初階", Advanced: "進階" };
+const DIFFICULTY_LABELS = { Basic: "初階", Advanced: "進階", Infinite: "無限模式" };
 const FORMAT_LABELS = { Trials: "題數制", Timed: "計時制" };
 const STATUS_LABELS = { Pending: "待審核", Approved: "已確認", Rejected: "已退回" };
 const DRAFT_REQUESTS = ["ReviewDraft", "RejectDraft", "ListDrafts", "GetDraft"];
@@ -118,8 +118,12 @@ export function initAi(app) {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.value = r.session_id;
-      const len = r.format === "Trials" ? `${r.trials} 題` : `${Math.round(r.duration_ms / 1000)} 秒`;
-      label.append(box, `${fmtTime(r.started_at_ms)}・${DIFFICULTY_LABELS[r.difficulty]}・${FORMAT_LABELS[r.format]} ${len}・命中 ${r.hits}`);
+      const len = r.format === "Trials" ? (r.trials + " 題") : (Math.round(r.duration_ms / 1000) + " 秒");
+      const mode = DIFFICULTY_LABELS[r.difficulty] ?? r.difficulty;
+      const details = r.format === "Endless"
+        ? [len, "接住 " + r.hits + " 顆", "分數 " + (r.score ?? "—")]
+        : [(FORMAT_LABELS[r.format] ?? r.format) + " " + len, "命中 " + r.hits];
+      label.append(box, [fmtTime(r.started_at_ms), mode, ...details].join("・"));
       li.append(label, el("span", "small", r.session_id));
       sessionsList.appendChild(li);
     }
@@ -177,13 +181,17 @@ export function initAi(app) {
 
     const body = $("ai-facts");
     body.replaceChildren();
+    const endlessSessions = new Set(
+      draft.facts.filter((fact) => fact.name === "接住光球").map((fact) => fact.session_id)
+    );
     for (const f of draft.facts) {
       const tr = document.createElement("tr");
       const value = el("td", "", f.value === null ? "缺少資料" : String(Number(f.value.toFixed(1))));
       if (f.value === null) value.setAttribute("data-low", "");
       const src = document.createElement("td");
       src.appendChild(sessionLink(f.session_id));
-      tr.append(el("td", "", f.name), value, el("td", "", f.unit), src, el("td", "", String(f.questions)));
+      const countUnit = endlessSessions.has(f.session_id) ? " 顆" : " 題";
+      tr.append(el("td", "", f.name), value, el("td", "", f.unit), src, el("td", "", f.questions + countUnit));
       body.appendChild(tr);
     }
 
