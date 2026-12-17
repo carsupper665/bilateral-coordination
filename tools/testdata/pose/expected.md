@@ -59,3 +59,4 @@
 尺寸（高×寬）：480×640；人物信心 ≥ 0.25 的偵測數：0
 
 
+`no_shoulders.jpg`：由 `full_body.jpg` 將 y < 200（頭、肩）塗黑，尺寸 670×190；半身規則 CPU 實測為 `LowConfidence`，不得為 `Valid`。

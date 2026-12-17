@@ -1,5 +1,7 @@
 # LLM 中繼伺服器（`llm_server`）
 
+Windows 使用者請看 [AI 摘要安裝與啟動方式](../README.md#4-ai-摘要選用)。
+
 本目錄為兒童雙側協調踩踏系統專用的私有 LLM 中繼伺服器（Go），在既有 `/v1/generate` 與 CLI Harness（Claude Code／Codex）之上提供 OpenAI 相容入口 `POST /v1/chat/completions`。
 
 App 核心的 `llm` 模組只呼叫標準 OpenAI 格式（`/v1/chat/completions`），其中 `model` 欄位對應本伺服器上的 provider ID（例如 `claude-code-main`）。

@@ -839,7 +839,7 @@ async fn begin_rhythm(
         return Err("找不到這個使用者代號".into());
     }
     if state.link.state() != LinkState::Connected || state.rhythm_trigger.is_none() {
-        return Err("請先連線並開啟無限模式的按壓判定".into());
+        return Err("請先連線並開啟無限模式的按壓板判定".into());
     }
     let source = state.source.ok_or("按壓板未連線")?;
     let calibration = calibration.current.as_ref().filter(|c| {
@@ -1809,7 +1809,7 @@ mod tests {
     async fn missing_pose_model_reports_error_without_blocking_sensor_stream() {
         let mut handle = pose_core("missing-model.onnx").await;
         let mut has_error = false;
-        for _ in 0..100 {
+        for _ in 0..1_000 {
             if matches!(
                 ping_status(&mut handle).await,
                 Event::DeviceStatus { pose_error: Some(ref e), .. } if !e.is_empty()
@@ -2152,7 +2152,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_game_checks_treadle_and_calibration_with_or_without_camera() {
-        // 踏板連線與校正檢查使用無姿態模型的核心。
+        // 按壓板連線與校正檢查使用無姿態模型的核心。
         let (mut no_pose, _) = test_core("sqlite::memory:".into()).await;
         // 沒有遊戲時送暫停 → 沒有進行中的遊戲
         no_pose.commands.send(Command::PauseGame).await.unwrap();
@@ -2272,7 +2272,7 @@ mod tests {
             }
         });
 
-        // 等第一幀 Valid Pose 完成後再接上踏板並開局，避免等推論時踏板逾時變 Stale
+        // 等第一幀 Valid Pose 完成後再接上按壓板並開局，避免等推論時按壓板逾時變 Stale
         loop {
             if matches!(handle.events.recv().await.unwrap(), Event::Pose { quality: PoseQuality::Valid, .. }) {
                 break;
@@ -2349,7 +2349,7 @@ mod tests {
             Event::Trigger { side, pressed: false, .. } if side == target1
         ));
 
-        // Feedback 1 秒期間定期送中立封包避免踏板逾時，直到第 2 題出題
+        // Feedback 1 秒期間定期送中立封包避免按壓板逾時，直到第 2 題出題
         let target2 = loop {
             tokio::select! {
                 ev = recv_non_sensor(&mut handle) => match ev {

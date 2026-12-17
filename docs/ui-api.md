@@ -25,7 +25,7 @@
 ## 事件
 
 - **DeviceStatus** 回應 Ping，列出核心收到的序列輸入塊數、相機幀數、姿態推論完成數、被新幀覆蓋丟棄的相機幀數，以及姿態模型載入或推論失敗的最後一個錯誤。範例 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":null,"pose_provider":null,"pose_provider_error":null}`；未載入模型時例如 `{"type":"DeviceStatus","serial_inputs":0,"camera_inputs":0,"pose_frames":0,"camera_dropped":0,"pose_error":"未設定姿態模型","pose_provider":null,"pose_provider_error":null}`。
-- **Pose** 每完成一幀姿態推論送一次。`frame_id` 從 1 依收到相機幀順序編號；`keypoints` 為 COCO 17 點的原圖像素座標與信心 `[x, y, confidence]`，`quality` 為 `"Valid"`（雙側髖、膝、踝可追蹤）、`"UpperBody"`（下肢關節不足，但左右肩、髖都在畫面內且信心至少 0.5）、`"LowConfidence"`（關節點不足）或 `"NoPerson"`（未偵測到人，此時 `keypoints` 為 `null`）；`infer_ms` 為單幀推論耗時毫秒數。推論失敗時不送此事件，錯誤記於 DeviceStatus 的 `pose_error`。
+- **Pose** 每完成一幀姿態推論送一次。`frame_id` 從 1 依收到相機幀順序編號；`keypoints` 為 COCO 17 點的原圖像素座標與信心 `[x, y, confidence]`，`quality` 為 `"Valid"`（雙側肩、髖、膝、踝可追蹤）、`"UpperBody"`（下肢關節不足，但左右肩、髖都在畫面內且信心至少 0.5）、`"LowConfidence"`（關節點不足）或 `"NoPerson"`（未偵測到人，此時 `keypoints` 為 `null`）；`infer_ms` 為單幀推論耗時毫秒數。推論失敗時不送此事件，錯誤記於 DeviceStatus 的 `pose_error`。
 
 ```json
 {"type":"Pose","frame_id":1,"capture_us":33000,"width":640,"height":480,"keypoints":[[320.0,100.0,0.9375],[328.0,92.0,0.875],[312.0,92.0,0.875],[340.0,96.0,0.75],[300.0,96.0,0.75],[360.0,150.0,0.9375],[280.0,150.0,0.9375],[380.0,220.0,0.875],[260.0,220.0,0.875],[390.0,280.0,0.875],[250.0,280.0,0.875],[345.0,290.0,0.9375],[295.0,290.0,0.9375],[350.0,380.0,0.875],[290.0,380.0,0.875],[355.0,460.0,0.875],[285.0,460.0,0.875]],"quality":"Valid","infer_ms":28}
@@ -51,8 +51,11 @@
 - **camera-preview**（由 `ui` 直接以 Tauri 事件 `"camera-preview"` 送出，非 `"core-event"`）每秒最多送 15 張，payload 為單張相機 JPEG 的標準 Base64 字串（不含 `data:image/jpeg;base64,` 前綴，不帶 `frame_id`，只供畫面即時顯示、不保存）。網頁以 `listen("camera-preview", ({ payload }) => …)` 接收後轉成 `data:image/jpeg;base64,${payload}` 顯示。
 - **serial-status**（由 `ui` 直接以 Tauri 事件 `"serial-status"` 送出，非 `"core-event"`）踏板序列埠的模式與狀態，有變就送一次；網頁送 `Ping` 或呼叫 `serial_set` 時也會補送目前狀態。`mode` 為 `"off"`／`"auto"`／`"port"`，`state` 為 `"off"`／`"searching"`／`"connected"`／`"retrying"`，`port`、`error` 沒有時為 `null`。範例：`{"mode":"auto","port":"COM5","state":"connected","error":null}`、`{"mode":"port","port":"COM5","state":"retrying","error":"COM5 開不了（找不到此序列埠）"}`。
 - **序列埠指令**（Tauri 指令，非 `send_command`；序列埠屬 `ui` 不屬核心）：`invoke("serial_list")` 回埠名陣列，例如 `["COM3","COM5"]`；`invoke("serial_set", { mode })` 切換模式，`mode` 為 `{"kind":"off","name":null}`、`{"kind":"auto","name":null}` 或 `{"kind":"port","name":"COM5"}`。預設模式：有設 `SERIAL_PORT` 用該埠；否則 `DEBUG=1` 為 `off`（用 TCP 假板子）；否則 `auto`。模式不是 `off` 時，TCP 假板子的資料不轉送。自動偵測每秒掃描所有埠，以 115200 開啟、1.5 秒內收到 3 包有效封包就選定；連上、斷開送 `Input::Link`，`source` 為 `Device`。
-- **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"按壓板未連線"}`。
+- **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"踏板未連線"}`。
 - **GameState** 遊戲狀態改變時送出。`phase` 為 `"WaitCenter" | "Prompt" | "Feedback" | "Paused" | "AnomalyPaused" | "Finished"`；`pause_reason` 為 `null | "Manual" | "Disconnected" | "Stale"`；`resumable` 代表目前送 `ResumeGame` 是否會被接受。
+  - 光球守護的 `streak` 每次命中加 1。同題第一次踩錯只送 `Shot`，保留連擊，放開換腳命中仍加 1。第二次踩錯在 `Shot` 後立即加送 `GameState`（仍為 `Prompt`，連擊為 0），不重出題、不重設倒數。之後命中從 1 開始。單題逾時也歸零。
+  - 暫停後重出原題會重置該題作答紀錄，連擊沿用暫停時的值。`SessionResult.best_streak` 記錄本局實際出現過的最高連擊。`SharpGuard` 仍只看連續首次選對。
+  - 無限模式由畫面依 `RhythmTrigger` 判定。太早踩不影響連擊。金色區第一次踩錯會停住場地與已玩時間，換腳接回仍加 1。再踩錯或整顆未接算漏接一次，連擊歸零。結算時透過 `FinishRhythmSession` 回傳 `best_streak`，集星進度只留在畫面。
 
 ```json
 {"type":"GameState","session_id":"S1700000000000","phase":"Prompt","trial_index":1,"trials":10,"score":0,"streak":0,"remaining_ms":null,"pause_reason":null,"resumable":false}

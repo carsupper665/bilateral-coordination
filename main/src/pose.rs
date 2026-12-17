@@ -252,12 +252,12 @@ fn classify_pose(keypoints: &[[f32; 3]; 17], width: u32, height: u32) -> PoseQua
             && x < width as f32
             && y < height as f32
     };
-    if (11..=16).all(visible) {
-        PoseQuality::Valid
-    } else if TORSO.into_iter().all(visible) {
-        PoseQuality::UpperBody
-    } else {
+    if !TORSO.into_iter().all(visible) {
         PoseQuality::LowConfidence
+    } else if (13..=16).all(visible) {
+        PoseQuality::Valid
+    } else {
+        PoseQuality::UpperBody
     }
 }
 
@@ -348,6 +348,10 @@ mod tests {
             engine.infer(jpeg.get_ref()).unwrap().quality,
             PoseQuality::UpperBody
         );
+
+        let no_shoulders = engine.infer(&read("no_shoulders.jpg")).unwrap();
+        println!("no_shoulders.jpg quality: {:?}", no_shoulders.quality);
+        assert!(matches!(no_shoulders.quality, PoseQuality::LowConfidence | PoseQuality::NoPerson));
 
         let empty = engine.infer(&read("empty.jpg")).unwrap();
         assert_eq!((empty.width, empty.height), (640, 480));
@@ -443,6 +447,9 @@ fn preload_torch() -> Result<(), Box<dyn Error>> {
     }
     let error = "找不到 libtorch（torch_cuda.dll 等），請在設定頁 DLL 路徑填 PyTorch 的 torch\\lib 資料夾";
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    if let Some(path) = torch_first(&std::env::var_os("PATH").unwrap_or_default()) {
+        std::env::set_var("PATH", path);
+    }
     unsafe {
         // 保留載入的模組供後續 tch 使用；沿用外殼套用 DLL_PATHS 後的 PATH。
         for dll in ["torch.dll", "torch_cpu.dll", "torch_cuda.dll", "c10_cuda.dll"] {
@@ -452,6 +459,16 @@ fn preload_torch() -> Result<(), Box<dyn Error>> {
         }
     }
     Ok(())
+}
+
+/// 把 libtorch 的資料夾移到 PATH 最前面：系統 CUDA 的同名 DLL 版本不同，排在前面會讓 torch_cuda.dll 載入失敗。
+#[cfg(any(test, all(windows, feature = "torch")))]
+fn torch_first(path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    let mut entries: Vec<_> = std::env::split_paths(path).collect();
+    let index = entries.iter().position(|dir| dir.join("torch_cuda.dll").is_file())?;
+    let torch = entries.remove(index);
+    entries.insert(0, torch);
+    std::env::join_paths(entries).ok()
 }
 
 #[cfg(any(windows, test))]
@@ -464,6 +481,20 @@ fn torch_model_path(onnx: &Path, override_path: Option<std::ffi::OsString>) -> s
 #[cfg(test)]
 mod portable_torch_tests {
     use super::*;
+
+    #[test]
+    fn torch_folder_goes_before_other_cuda_folders() {
+        let root = std::env::temp_dir().join(format!("torch-first-{}", std::process::id()));
+        let [cuda, torch, other] = ["cuda", "torch", "other"].map(|name| root.join(name));
+        std::fs::create_dir_all(&torch).unwrap();
+        std::fs::write(torch.join("torch_cuda.dll"), []).unwrap();
+        let path = std::env::join_paths([&cuda, &torch, &other]).unwrap();
+        let moved = torch_first(&path);
+        let missing = torch_first(&std::env::join_paths([&cuda, &other]).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(moved, Some(std::env::join_paths([&torch, &cuda, &other]).unwrap()));
+        assert_eq!(missing, None);
+    }
 
     #[test]
     fn torch_model_follows_onnx_unless_overridden() {
