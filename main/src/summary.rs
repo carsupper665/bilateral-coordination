@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 pub const FORBIDDEN_TERMS: &[&str] = &["確診", "診斷為", "疾病", "治療", "療效", "治癒", "處方", "病症"];
-pub const DRAFT_FORMAT: &str = "請固定分為四段，每段用段名開頭：任務表現／可比變化／來源場次／待確認事項。所有數字一律寫阿拉伯數字。只寫摘要內容，不要複述或引用任何整理規則（例如「不可用 0 代替」「依規則不自行計算」這類說明）。";
+pub const DRAFT_FORMAT: &str = "請固定分為四段，每段用段名開頭：任務表現／可比變化／來源場次／待確認事項。所有數字一律寫阿拉伯數字。提到有幾場時，只能用「共 3 場」「2 場有效」「1 場異常」這三種寫法（數字換成實際場數），各自獨立成句並用逗號隔開；其他情況不要寫場數，直接列場次 ID。除了工具給的數值，不要寫自己數出來的數量（例如「這 3 項指標」「重做 1 場」），直接列出名稱。只寫摘要內容，不要複述或引用任何整理規則（例如「不可用 0 代替」「依規則不自行計算」這類說明）。";
 pub const ERR_REJECTED: &str = "草稿已退回，不能再審核或退回";
 /// 草稿與畫面都要顯示的提醒。
 pub const NOTICE: &str = "草稿僅整理任務紀錄，診斷與訓練調整由專業人員判斷";
@@ -140,6 +140,62 @@ pub fn unverified_numbers(text: &str, facts: &[Fact]) -> Vec<String> {
 }
 
 pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str])]) -> Vec<String> {
+    unverified_numbers_in(text, facts, extra, None)
+}
+
+/// 草稿固定的四個段名。
+const SECTIONS: [&str; 4] = ["任務表現", "可比變化", "來源場次", "待確認事項"];
+
+/// 草稿用到的場次數。
+struct SessionCounts { total: usize, valid: usize }
+
+impl SessionCounts {
+    /// 只認固定寫法的場數（`DRAFT_FORMAT` 要求 AI 這樣寫），數字前後整段都要符合；其他寫法回 `None`，照原本規則核對。
+    /// 回傳正確場數，以及寫法是否明確到「對不上就一定要擋」。
+    fn expected(&self, before: &str, after: &str) -> Option<(usize, bool)> {
+        let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let (mut before, after) = (compact(before), compact(after.split(['（', '）', '(', ')']).next().unwrap_or("")));
+        // 括號裡的場數只在補充前一個場數時才認得（「共 4 場（3 場有效）」）；「有效場次（共 4 場）」的意思要連括號外一起看。
+        if let Some((outer, inner)) = before.rsplit_once(['（', '(']) {
+            let outer = outer.strip_suffix('次').unwrap_or(outer).strip_suffix('場')?;
+            if !outer.strip_suffix('個').unwrap_or(outer).ends_with(|c: char| c.is_ascii_digit()) { return None; }
+            before = inner.to_string();
+        }
+        let before = SECTIONS.iter()
+            .find_map(|title| before.strip_prefix(*title)).unwrap_or(&before);
+        let after = after.strip_prefix('個').unwrap_or(&after);
+        let abnormal = self.total - self.valid;
+
+        // 「有效場數 2」「異常場次共 1 場」
+        for (word, count) in [("總", self.total), ("有效", self.valid), ("異常", abnormal)] {
+            let label = before.strip_prefix(word).and_then(|s| s.strip_prefix("場數").or_else(|| s.strip_prefix("場次")));
+            if label.is_some_and(|s| ["", "共", "為", "是", "有", "共有"].contains(&s)) && ["", "場", "場次"].contains(&after) {
+                return Some((count, true));
+            }
+        }
+        // 「2 場有效」「1 個異常場次」
+        let opening = ["", "共", "共有", "有"].contains(&before);
+        for (word, count) in [("有效", self.valid), ("異常", abnormal)] {
+            let tail = after.strip_prefix("場次").or_else(|| after.strip_prefix('場'))
+                .map(|s| s.trim_start_matches(['均', '皆', '都', '為', '是']).strip_prefix(word))
+                .unwrap_or_else(|| after.strip_prefix(word).filter(|s| !s.is_empty()));
+            if opening && tail.is_some_and(|s| ["", "場", "場次"].contains(&s)) { return Some((count, true)); }
+        }
+        // 「共 3 場」「3 個場次分屬不同設定」；後面若在講其中一部分，就不當成總場數。
+        let rest = after.strip_prefix("場次").or_else(|| after.strip_prefix('場'))?;
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric()) || rest.starts_with(['地', '景', '合', '面', '館', '域', '所'])
+            || ["效", "正常", "異常", "排除", "扣除", "剩", "相同", "同一", "一致", "中止", "中斷", "提前"].iter().any(|w| rest.contains(w)) {
+            return None;
+        }
+        match before.strip_prefix("本次").unwrap_or(before) {
+            "共" | "共有" | "共計" | "總計" | "合計" => Some((self.total, true)),
+            "" => Some((self.total, false)),
+            _ => None,
+        }
+    }
+}
+
+fn unverified_numbers_in(text: &str, facts: &[Fact], extra: &[(f64, &[&str])], sessions: Option<&SessionCounts>) -> Vec<String> {
     let normalized: String = text.chars().map(|c| match c {
         '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap(),
         '．' => '.', _ => c,
@@ -171,10 +227,18 @@ pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str
     }
     let normalized: String = chars.into_iter().collect();
     let mut out = Vec::new();
+    let mut consumed = 0;
+    let mut previous_clause = "";
     for clause in normalized.split(['，', '。', '；', '：', '、', '\n', ',', ';', ':']) {
+        // 冒號前面若不是段名，就是在講別的東西（「命中題數：4 場次 S1」），不當成場數。
+        let after_label = normalized[..consumed].ends_with(['：', ':']) && !SECTIONS.contains(&previous_clause.trim());
+        consumed += clause.len() + normalized[consumed + clause.len()..].chars().next().map_or(0, char::len_utf8);
+        previous_clause = clause;
         let chars: Vec<char> = clause.chars().collect();
         let mut i = 0;
         let mut previous_end = 0;
+        let expected_sessions = |start: usize, end: usize| sessions.filter(|_| !after_label).and_then(|s|
+            s.expected(&chars[..start].iter().collect::<String>(), &chars[end..].iter().collect::<String>()));
         while i < chars.len() {
             if "一二三四五六七八九十".contains(chars[i]) {
                 let start = i;
@@ -184,6 +248,15 @@ pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str
                     let (a, b) = token.split_once('十').unwrap();
                     a.chars().count() <= 1 && b.chars().count() <= 1 && !b.contains('十')
                 } else { token.chars().count() == 1 };
+                if let (true, Some((count, strict))) = (valid, expected_sessions(start, i)) {
+                    let digit = |s: &str, empty: usize| s.chars().next().map_or(empty, |c| "一二三四五六七八九".chars().position(|d| d == c).map_or(0, |p| p + 1));
+                    let number = token.split_once('十').map_or_else(|| digit(&token, 0), |(a, b)| digit(a, 1) * 10 + digit(b, 0));
+                    if number == count { continue; }
+                    if strict {
+                        if !out.contains(&token) { out.push(token); }
+                        continue;
+                    }
+                }
                 if valid && !start.checked_sub(1).is_some_and(|p| "上下這那同每第再又".contains(chars[p]))
                     && chars.get(i).is_some_and(|c| "題次秒局場".contains(*c)) && !out.contains(&token) { out.push(token); }
                 continue;
@@ -204,6 +277,14 @@ pub fn unverified_numbers_with(text: &str, facts: &[Fact], extra: &[(f64, &[&str
             let prefix: String = chars[previous_end..start].iter().collect();
             previous_end = i;
             if prefix.trim_end().ends_with('第') { continue; }
+            let token: String = chars[start..i].iter().collect();
+            if let Some((count, strict)) = expected_sessions(start, i).filter(|_| !token.contains('.')) {
+                if token.parse::<usize>() == Ok(count) { continue; }
+                if strict {
+                    if !out.contains(&token) { out.push(token); }
+                    continue;
+                }
+            }
             let sign = start.checked_sub(1).filter(|p| *p == 0 || !chars[*p - 1].is_ascii_digit()).map(|p| chars[p]);
             let signed = matches!(sign, Some('-' | '−' | '－' | '+' | '＋'));
             let token: String = chars[if signed { start - 1 } else { start }..i].iter().collect();
@@ -283,9 +364,21 @@ async fn setting_numbers(db: &SqlitePool, staff_id: &str, user_id: &str, ids: &[
     Ok(numbers)
 }
 
+/// 存取權由 `setting_numbers` 先檢查過。
+async fn session_counts(db: &SqlitePool, ids: &[String]) -> Result<SessionCounts, Error> {
+    let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
+    let mut valid = 0;
+    for id in &unique {
+        let s = store::find_session(db, id).await?.ok_or_else(|| format!("找不到場次：{id}"))?;
+        valid += usize::from(agent::anomaly_reason(&s).is_none());
+    }
+    Ok(SessionCounts { total: unique.len(), valid })
+}
+
 pub async fn check_numbers(db: &SqlitePool, staff_id: &str, user_id: &str, used_sessions: &[String], text: &str, facts: &[Fact]) -> Result<Vec<String>, String> {
     let extra = setting_numbers(db, staff_id, user_id, used_sessions).await.map_err(|e| e.to_string())?;
-    Ok(unverified_numbers_with(text, facts, &extra))
+    let sessions = session_counts(db, used_sessions).await.map_err(|e| e.to_string())?;
+    Ok(unverified_numbers_in(text, facts, &extra, Some(&sessions)))
 }
 
 /// 產生草稿：agent 出錯回錯誤訊息，不存草稿。
@@ -772,6 +865,56 @@ mod tests {
         assert!(!draft.unverified_numbers.contains(&"0".into()));
         assert!(!draft.unverified_numbers.is_empty());
         assert_eq!(draft.unverified_numbers, check_numbers(&db, "T01", "K01", &draft.used_sessions, &draft.text, &draft.facts).await.unwrap());
+    }
+
+    #[test]
+    fn session_counts_match_the_sessions_used_by_the_draft() {
+        let facts = [fact(Some(8.0), 10)];
+        let counts = SessionCounts { total: 4, valid: 3 };
+        let settings = [(6000.0, ANSWER_KEYWORDS)];
+        let check = |text: &str| unverified_numbers_in(text, &facts, &settings, Some(&counts));
+        for text in ["4 個場次分屬不同遊戲設定", "共 4 場", "共４場", "四場", "共四場", "四個場次", "本次共有 4 場", "總場數 4",
+            "任務表現　共 4 場，3 場有效，1 場異常", "共 4 場（有效場次 3 場，異常場次 1 場）", "有效場數 3、異常場數 1",
+            "3 場均有效", "3 個有效場次", "1 場為異常場次", "來源場次：共 4 場，3 場有效",
+            "第 5 場", "第三場", "命中題數 8 場次 SA", "完成題數 10 場次 SA", "作答時間 6000 場次 SA"] {
+            assert!(check(text).is_empty(), "{text}");
+        }
+        for (text, expected) in [("5 個場次", "5"), ("共 3 場", "3"), ("本次共有 2 場", "2"), ("總場數 3", "3"), ("本次使用 1 個場次", "1"),
+            ("4 場有效", "4"), ("4 場均有效", "4"), ("4 場均為正常場次", "4"), ("4 場無效", "4"), ("2 場異常", "2"), ("3 場被判定為異常", "3"), ("異常場次 4 場", "4"),
+            ("有效場次共 1 場（已排除異常場次）", "1"), ("排除異常後共 4 場", "4"), ("排除 1 場異常後剩 4 場", "1"),
+            ("相同遊戲設定下共有 4 場有效紀錄", "4"), ("相同設定下有 3 場有效紀錄", "3"), ("SA 與 SB 這 2 場設定相同", "2"),
+            ("場次 SA 在相同設定下僅 2 場有效紀錄", "2"), ("4 場設定相同", "4"), ("五場", "五"), ("共五個場次", "五"), ("共八場", "八"),
+            // 8、10 是成績裡有的數字，也不能拿來冒充場數。
+            ("有效場次（共 4 場）", "4"), ("命中題數（題）4　場次 SA", "4"), ("命中題數：4 場次 SA", "4"), ("命中題數：4　場次：SA", "4"), ("有效場次：共 4 場", "4"), ("題數制共 2 場，其中 1 場異常", "2"), ("共 4.0000000000000001 場", "4.0000000000000001"),
+            ("共 8 場", "8"), ("10 場有效", "10"), ("增加 4 場", "4"), ("增加四場", "四"), ("共使用 4 個場地", "4"), ("4 個場地", "4"),
+            ("命中 4 題", "4"), ("命中題數 4 場次 SA", "4"), ("完成題數 3 場次 SA", "3"), ("命中題數四場次 SA", "四"), ("4.5 場", "4.5"), ("-4 場", "-4")] {
+            assert_eq!(check(text).first().map(String::as_str), Some(expected), "{text}");
+        }
+        assert_eq!(check("排除 1 場異常後剩 4 場"), ["1", "4"]);
+    }
+
+    /// 沒有固定寫法的句子，結果必須跟沒有場數核對時完全一樣。
+    #[test]
+    fn unrecognized_session_wording_keeps_the_previous_result() {
+        let facts = [fact(Some(2.0), 3)];
+        let counts = SessionCounts { total: 5, valid: 4 };
+        for text in ["2 場為題數制", "排除 1 場異常後剩 3 場", "SA 與 SB 這 2 場設定相同", "兩場皆為有效場次", "任一場次", "三個場次", "增加 5 場",
+            "有效場次（共 2 場）", "有效場次：共 2 場", "場次 SA 在相同設定下僅 3 場有效紀錄", "其中 1 場異常", "其中 2 場有效", "共 2.0 場"] {
+            assert_eq!(unverified_numbers_in(text, &facts, &[], Some(&counts)), unverified_numbers(text, &facts), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_numbers_counts_used_sessions_from_store() {
+        let db = memory_db().await;
+        let ids = seed_demo(&db).await;
+        let facts = [fact(Some(8.0), 10)];
+        let check = |text: &'static str| check_numbers(&db, "T01", "K01", &ids, text, &facts);
+        assert!(check("共 2 場，2 場有效，0 場異常").await.unwrap().is_empty());
+        assert_eq!(check("共 3 場").await.unwrap(), ["3"]);
+        sqlx::query("UPDATE sessions SET status = 'Aborted', abort_reason = 'Manual' WHERE session_id = $1").bind(&ids[1]).execute(&db).await.unwrap();
+        assert!(check("2 個場次，1 場有效，1 場異常").await.unwrap().is_empty());
+        assert_eq!(check("2 場有效").await.unwrap(), ["2"]);
     }
 
     #[test]

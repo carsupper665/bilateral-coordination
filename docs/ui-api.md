@@ -85,7 +85,7 @@
 ```
 
 - **Users**、**Staff**、**Sessions**、**SessionDetail**、**Comparable**、**PersonalBest**、**Leaderboard**、**GoalBadge** 是上面各查詢指令的回應，`SessionResult` 欄位同上。遊戲結束時核心先寫入資料庫再送 `SessionResult`；這位使用者第一場完成的場次會在 `badges` 加 `"GardenRookie"`。
-- **Draft** 一份摘要草稿（`GenerateDraft`、`ReviewDraft`、`GetDraft` 的回應）。`draft` 欄位：`draft_id`、`user_id`、`staff_id`（產生者）、`status`（`"Pending"` 待審核／`"Approved"` 已確認）、`question`、`used_sessions`（AI 實際讀到的場次）、`text`（AI 原稿，不改）、`facts`（後端算出的數值：`name`、`value`（缺值 `null`）、`unit`、`session_id`、`questions` 完成題數）、`limits`（資料不足、異常排除等限制）、`unverified_numbers`（原稿裡在 `facts` 查不到的數字，四捨五入到該數字的小數位數比對；場次 ID 裡的數字不算；會誤報日期、「第 3 題」這類，由審核者判斷）、`model`、`notice`（固定提醒，畫面要顯示）、`created_at_ms`、`reviews`（`staff_id`、`edited_text`、`approved`、`at_ms`，舊到新；最新的修改內容以最後一筆有 `edited_text` 的為準）。
+- **Draft** 一份摘要草稿（`GenerateDraft`、`ReviewDraft`、`GetDraft` 的回應）。`draft` 欄位：`draft_id`、`user_id`、`staff_id`（產生者）、`status`（`"Pending"` 待審核／`"Approved"` 已確認）、`question`、`used_sessions`（AI 實際讀到的場次）、`text`（AI 原稿，不改）、`facts`（後端算出的數值：`name`、`value`（缺值 `null`）、`unit`、`session_id`、`questions` 完成題數）、`limits`（資料不足、異常排除等限制）、`unverified_numbers`（原稿裡在 `facts` 查不到的數字，四捨五入到該數字的小數位數比對；場次 ID 裡的數字不算；固定寫法的場數（「共 3 場」「2 場有效」「1 場異常」等）用 `used_sessions` 的場次核對；會誤報日期、「第 3 題」這類，由審核者判斷）、`model`、`notice`（固定提醒，畫面要顯示）、`created_at_ms`、`reviews`（`staff_id`、`edited_text`、`approved`、`at_ms`，舊到新；最新的修改內容以最後一筆有 `edited_text` 的為準）。
 - **Drafts** `ListDrafts` 的回應。**DraftError** `GenerateDraft` 失敗（無存取權、沒有有效資料、場次與日期區間只能擇一、LLM 未設定或出錯），不會產生草稿。
 
 ```json
