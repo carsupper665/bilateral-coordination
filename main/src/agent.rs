@@ -184,14 +184,19 @@ pub fn session_metrics(s: &SessionResult) -> (Vec<Fact>, Vec<String>) {
         limits.push(format!("場次 {} 完成題數為 0，無可計算指標", s.session_id));
         [None; 7]
     } else {
-        if s.rt_left_ms.is_none() {
+        // 無限模式沒有量這三項，不能把固定寫入的 0 當成表現。
+        let endless = s.format == Format::Endless;
+        if endless {
+            limits.push(format!("場次 {} 為無限模式，不記錄首次選對與左右反應時間", s.session_id));
+        }
+        if !endless && s.rt_left_ms.is_none() {
             limits.push(format!("場次 {} 無左側首次選對紀錄，缺少左側反應時間", s.session_id));
         }
-        if s.rt_right_ms.is_none() {
+        if !endless && s.rt_right_ms.is_none() {
             limits.push(format!("場次 {} 無右側首次選對紀錄，缺少右側反應時間", s.session_id));
         }
         [
-            Some(f64::from(s.hits)), Some(f64::from(s.first_try)), Some(f64::from(s.misses)),
+            Some(f64::from(s.hits)), (!endless).then(|| f64::from(s.first_try)), Some(f64::from(s.misses)),
             Some(f64::from(s.left_hits)), Some(f64::from(s.right_hits)), s.rt_left_ms, s.rt_right_ms,
         ]
     };
@@ -683,6 +688,17 @@ pub(crate) mod tests {
         assert_eq!(msgs.len(), 2);
         assert!(matches!(&msgs[0], Message::System(s) if s == SYSTEM_PROMPT));
         assert!(matches!(&msgs[1], Message::User(u) if u.contains("K01") && u.contains("S1, S2") && u.contains("請整理")));
+    }
+
+    #[test]
+    fn infinite_mode_reports_first_try_as_missing_instead_of_zero() {
+        let trials = [mk_trial("R1", 1, Side::Left, true, true, Some(400))];
+        let mut s = summarize("R1".into(), &cfg("K01", Difficulty::Infinite, Format::Endless), SessionStatus::Completed, None, &trials);
+        (s.first_try, s.rt_left_ms) = (0, None);
+        let (facts, limits) = session_metrics(&s);
+        let values: Vec<_> = facts.iter().map(|f| f.value).collect();
+        assert_eq!(values, [Some(1.0), None, Some(0.0), Some(1.0), Some(0.0), None, None]);
+        assert_eq!(limits, ["場次 R1 為無限模式，不記錄首次選對與左右反應時間"]);
     }
 
     #[test]

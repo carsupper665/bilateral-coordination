@@ -42,7 +42,13 @@ GPU 的姿態辨識使用 **PyTorch**。GPU 檔案約 3 GB，所以沒有放進�
 
 ### 4. AI 摘要（選用）
 
-在「設定」填 LLM 服務位址與模型，金鑰放在環境變數 `LLM_API_KEY`，再重開 App。自己架伺服器請看 [llm_server/README.md](llm_server/README.md)。
+1. 準備 Claude 帳號。從 [Releases](https://github.com/carsupper665/bilateral-coordination/releases/latest) 下載 `BilateralCoordination-llm-server-<版本>-windows-x64.zip`，解壓縮到 `BilateralCoordination.exe` 旁邊。
+2. 雙擊 `start-with-ai.cmd`。首次使用依提示安裝 Claude CLI（需要含 npm 的 Node.js），在 PowerShell 執行畫面提供的登入指令，登入後再雙擊啟動檔。
+3. 以後都用這個啟動檔開啟 App，無須填設定頁。請保留啟動視窗，關閉 App 時伺服器會一起停止。
+
+產生摘要時，成績與代號會送到 Anthropic。代號不要用真名，摘要要由大人確認。
+
+自己架伺服器請看 [llm_server/README.md](llm_server/README.md)。使用其他 OpenAI 相容服務時，在「設定」填服務位址與模型，將金鑰放在環境變數 `LLM_API_KEY`，再重開 App。
 
 ## 常見問題
 
