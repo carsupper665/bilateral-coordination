@@ -53,6 +53,9 @@
 - **序列埠指令**（Tauri 指令，非 `send_command`；序列埠屬 `ui` 不屬核心）：`invoke("serial_list")` 回埠名陣列，例如 `["COM3","COM5"]`；`invoke("serial_set", { mode })` 切換模式，`mode` 為 `{"kind":"off","name":null}`、`{"kind":"auto","name":null}` 或 `{"kind":"port","name":"COM5"}`。預設模式：有設 `SERIAL_PORT` 用該埠；否則 `DEBUG=1` 為 `off`（用 TCP 假板子）；否則 `auto`。模式不是 `off` 時，TCP 假板子的資料不轉送。自動偵測每秒掃描所有埠，以 115200 開啟、1.5 秒內收到 3 包有效封包就選定；連上、斷開送 `Input::Link`，`source` 為 `Device`。
 - **GameError** 開局條件或遊戲控制命令不合時機時送出。範例：`{"type":"GameError","error":"踏板未連線"}`。
 - **GameState** 遊戲狀態改變時送出。`phase` 為 `"WaitCenter" | "Prompt" | "Feedback" | "Paused" | "AnomalyPaused" | "Finished"`；`pause_reason` 為 `null | "Manual" | "Disconnected" | "Stale"`；`resumable` 代表目前送 `ResumeGame` 是否會被接受。
+  - 光球守護的 `streak` 每次命中加 1。同題第一次踩錯只送 `Shot`，保留連擊，放開換腳命中仍加 1。第二次踩錯在 `Shot` 後立即加送 `GameState`（仍為 `Prompt`，連擊為 0），不重出題、不重設倒數。之後命中從 1 開始。單題逾時也歸零。
+  - 暫停後重出原題會重置該題作答紀錄，連擊沿用暫停時的值。`SessionResult.best_streak` 記錄本局實際出現過的最高連擊。`SharpGuard` 仍只看連續首次選對。
+  - 無限模式由畫面依 `RhythmTrigger` 判定。太早踩不影響連擊。金色區第一次踩錯會停住場地與已玩時間，換腳接回仍加 1。再踩錯或整顆未接算漏接一次，連擊歸零。結算時透過 `FinishRhythmSession` 回傳 `best_streak`，集星進度只留在畫面。
 
 ```json
 {"type":"GameState","session_id":"S1700000000000","phase":"Prompt","trial_index":1,"trials":10,"score":0,"streak":0,"remaining_ms":null,"pause_reason":null,"resumable":false}

@@ -1,21 +1,19 @@
-const GRID_CELLS = 8;
+import { initStage } from "./stage.js";
+
 const ANOMALY_LABELS = {
   Disconnected: "踏板斷線",
   Stale: "資料逾時",
 };
 
-export function initGame(app) {
+export function initGame(app, audio) {
+  const stage = initStage(app, "game", audio);
   const pauseBtn = document.querySelector("#game-pause-btn");
   const resumeBtn = document.querySelector("#game-resume-btn");
   const endBtn = document.querySelector("#game-end-btn");
   const progressEl = document.querySelector("#game-progress");
   const scoreEl = document.querySelector("#game-score");
   const answerBar = document.querySelector("#game-answer-bar");
-  const laneLeft = document.querySelector("#game-lane-left");
-  const laneRight = document.querySelector("#game-lane-right");
   const lineText = document.querySelector("#game-line-text");
-  const feedbackEl = document.querySelector("#game-feedback");
-  const mascotEl = document.querySelector("#game-mascot");
   const feedbackBody = document.querySelector("#game-feedback-body");
   const endDialog = document.querySelector("#game-end-dialog");
   const endCancelBtn = document.querySelector("#game-end-cancel");
@@ -29,61 +27,15 @@ export function initGame(app) {
   controlErrorEl.hidden = true;
   pauseBtn.parentElement.prepend(controlErrorEl);
 
-  const cellsLeft = [];
-  const cellsRight = [];
-  for (let i = 0; i < GRID_CELLS; i += 1) {
-    const cl = document.createElement("div");
-    cl.className = "cell";
-    laneLeft.appendChild(cl);
-    cellsLeft.push(cl);
-    const cr = document.createElement("div");
-    cr.className = "cell";
-    laneRight.appendChild(cr);
-    cellsRight.push(cr);
-  }
-
   let sessionId = null;
-  let creatures = { Left: null, Right: null };
+  let wrongShots = 0;
+  let hitSide = null;
   let answerAnim = null;
   let timedClock = null;
   let lastAnomalyReason = "";
   let prePausePhase = "WaitCenter";
   let rafId = 0;
   let lastState = null;
-
-  function clearLanes() {
-    for (const c of cellsLeft) c.textContent = "";
-    for (const c of cellsRight) c.textContent = "";
-    creatures = { Left: null, Right: null };
-  }
-
-  function setFeedback(kind, text, withStar = false) {
-    feedbackEl.classList.remove("perfect", "regret");
-    mascotEl.classList.remove("wrong");
-    if (kind === "perfect") {
-      feedbackEl.classList.add("perfect");
-    } else if (kind === "regret") {
-      feedbackEl.classList.add("regret");
-      void mascotEl.offsetWidth;
-      mascotEl.classList.add("wrong");
-    }
-    feedbackBody.textContent = "";
-    if (kind === "perfect") {
-      const cue = document.createElement("span");
-      cue.className = "cue-perfect";
-      cue.textContent = text;
-      feedbackBody.appendChild(cue);
-    } else {
-      feedbackBody.textContent = text;
-    }
-    if (withStar) {
-      const star = document.createElement("img");
-      star.src = "assets/star.svg";
-      star.className = "feedback-icon";
-      star.alt = "星星";
-      feedbackBody.appendChild(star);
-    }
-  }
 
   function tickTimers() {
     const now = performance.now();
@@ -102,36 +54,28 @@ export function initGame(app) {
   }
 
   function ensureRaf() {
-    if (!rafId) rafId = requestAnimationFrame(tickTimers);
+    if (!rafId && app.state.page === "game" && !document.hidden) {
+      rafId = requestAnimationFrame(tickTimers);
+    }
   }
 
-  function launchLightball(side) {
-    const cells = side === "Left" ? cellsLeft : cellsRight;
-    const ball = document.createElement("img");
-    ball.src = "assets/lightball.svg";
-    ball.className = "lightball";
-    ball.alt = "";
-    cells[GRID_CELLS - 1].appendChild(ball);
-    setTimeout(() => ball.remove(), 320);
+  function syncTimers() {
+    if (app.state.page === "game" && !document.hidden) ensureRaf();
+    else {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
   }
+  app.onPageChange(syncTimers);
+  document.addEventListener("visibilitychange", syncTimers);
 
   function placePrompt(ev) {
-    clearLanes();
-    const place = (cells, side, dist) => {
-      const idx = Math.max(0, Math.min(GRID_CELLS - 1, GRID_CELLS - dist));
-      const el = document.createElement("div");
-      el.className = "creature";
-      if (ev.highlight && ev.target === side) el.classList.add("nearest");
-      if (ev.highlight) el.textContent = String(dist);
-      cells[idx].appendChild(el);
-      creatures[side] = el;
-    };
-    place(cellsLeft, "Left", ev.left_dist);
-    place(cellsRight, "Right", ev.right_dist);
-
+    wrongShots = 0;
+    hitSide = null;
+    stage.prompt(ev);
     answerBar.style.width = "100%";
     answerAnim = { startAt: performance.now(), durationMs: ev.answer_ms, running: true };
-    setFeedback("neutral", "踩住比較近的那一側，維持 0.3 秒。");
+    feedbackBody.textContent = "哪隻小殭屍比較近？踩住那一側 0.3 秒";
     ensureRaf();
   }
 
@@ -175,7 +119,7 @@ export function initGame(app) {
       if (newSession) {
         sessionId = ev.session_id;
         app.state.trialResults = [];
-        clearLanes();
+        stage.reset();
         lastAnomalyReason = "";
         prePausePhase = "WaitCenter";
       }
@@ -184,8 +128,14 @@ export function initGame(app) {
         app.goTo("game");
       }
 
-      scoreEl.textContent = ev.streak >= 3 ? `得分 ${ev.score}（連對 ${ev.streak}）` : `得分 ${ev.score}`;
-      scoreEl.classList.toggle("hot", ev.streak >= 3);
+      scoreEl.textContent = `得分 ${ev.score}`;
+      stage.play(["WaitCenter", "Prompt", "Feedback"].includes(ev.phase));
+      if (ev.phase === "Feedback" && hitSide) {
+        feedbackBody.textContent = stage.win(hitSide, ev.streak, ev.score, wrongShots === 1);
+        hitSide = null;
+      } else {
+        stage.score(ev.streak, ev.score);
+      }
 
       if (ev.trials !== null) {
         timedClock = null;
@@ -204,10 +154,10 @@ export function initGame(app) {
       }
 
       if (ev.phase === "WaitCenter") {
-        clearLanes();
+        stage.hideMobs();
         answerBar.style.width = "100%";
         lineText.textContent = "回到中間";
-        setFeedback("neutral", "回到中間");
+        feedbackBody.textContent = "先放開踏板，回到中間";
       } else {
         lineText.textContent = "防線";
       }
@@ -220,10 +170,8 @@ export function initGame(app) {
         prePausePhase = ev.phase;
       }
       if (ev.phase === "Paused") {
-        setFeedback(
-          "neutral",
-          prePausePhase === "Prompt" ? "按「繼續」後重新開始本題" : "按「繼續」後進入下一題",
-        );
+        feedbackBody.textContent = prePausePhase === "Prompt"
+          ? "按「繼續」後重新開始本題" : "按「繼續」後進入下一題";
       }
 
       if (ev.phase === "AnomalyPaused") {
@@ -245,26 +193,22 @@ export function initGame(app) {
     } else if (ev.type === "Prompt") {
       placePrompt(ev);
     } else if (ev.type === "Shot") {
-      launchLightball(ev.side);
       if (ev.hit) {
         if (answerAnim) answerAnim.running = false;
-        const targetEl = creatures[ev.side];
-        const cells = ev.side === "Left" ? cellsLeft : cellsRight;
-        if (targetEl) {
-          targetEl.classList.add("hit");
-          cells[0].appendChild(targetEl);
-          setTimeout(() => targetEl.remove(), 420);
-        }
-        setFeedback("perfect", "方向正確！", true);
+        // 等緊接著的 GameState 提供連擊與得分，再播放對應層次的回饋。
+        hitSide = ev.side;
       } else {
-        setFeedback("regret", "回到中間，再試一次");
+        wrongShots += 1;
+        if (wrongShots === 1) feedbackBody.textContent = stage.wrong(ev.side);
+        else if (wrongShots === 2) feedbackBody.textContent = stage.rest(ev.side);
+        else feedbackBody.textContent = `放開，換${ev.side === "Left" ? "右" : "左"}腳再試一次`;
       }
     } else if (ev.type === "TrialResult") {
       if (ev.session_id === sessionId) app.state.trialResults.push(ev);
       if (answerAnim) answerAnim.running = false;
       if (!ev.hit) {
         answerBar.style.width = "0%";
-        setFeedback("regret", "時間到");
+        feedbackBody.textContent = "時間到，" + stage.rest();
       }
     } else if (ev.type === "SessionResult") {
       app.state.lastSessionResult = ev;

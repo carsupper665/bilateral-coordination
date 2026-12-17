@@ -401,6 +401,7 @@ pub(crate) struct GameSession {
     trial_index: u32,
     score: u32,
     streak: u32,
+    best_streak: u32,
     left_pressed: bool,
     right_pressed: bool,
     link_state: LinkState,
@@ -425,7 +426,7 @@ impl GameSession {
         let (deck, time_left_ms) = (Deck::new(&config, seed), config.duration_ms);
         let mut session = Self {
             session_id, config, deck, session_started_ms: now_ms,
-            phase: GamePhase::WaitCenter, trial_index: 0, score: 0, streak: 0,
+            phase: GamePhase::WaitCenter, trial_index: 0, score: 0, streak: 0, best_streak: 0,
             left_pressed: pressed.0, right_pressed: pressed.1,
             link_state: LinkState::Connected,
             last_anomaly: None, pending_prompt: None, prompt_at_ms: 0, wrong_shots: 0,
@@ -666,7 +667,8 @@ impl GameSession {
         if side == spec.target {
             let first_try = self.wrong_shots == 0;
             self.score += 1;
-            self.streak = if first_try { self.streak + 1 } else { 0 };
+            self.streak += 1;
+            self.best_streak = self.best_streak.max(self.streak);
             self.pending_prompt = None;
             let res = self.enter_feedback(now_ms, spec, true, first_try);
             out.push(GameOutput::Shot { session_id: self.session_id.clone(), trial_index: self.trial_index, side, hit: true });
@@ -676,6 +678,10 @@ impl GameSession {
             self.wrong_shots += 1;
             self.awaiting_release = true;
             out.push(GameOutput::Shot { session_id: self.session_id.clone(), trial_index: self.trial_index, side, hit: false });
+            if self.wrong_shots == 2 {
+                self.streak = 0;
+                out.push(self.state_output(now_ms));
+            }
         }
     }
 
@@ -706,13 +712,16 @@ impl GameSession {
         self.last_anomaly = None;
         self.phase = GamePhase::Finished;
         out.push(self.state_output(now_ms));
-        out.push(GameOutput::SessionResult(summarize(
+        let mut result = summarize(
             self.session_id.clone(),
             &self.config,
             status,
             abort_reason,
             &self.results,
-        )));
+        );
+        // 暫停重出會捨棄先前的錯踩紀錄，結算連擊須以實際送出的狀態為準。
+        result.best_streak = self.best_streak;
+        out.push(GameOutput::SessionResult(result));
     }
 
     fn current_pause_reason(&self) -> Option<PauseReason> {
@@ -989,6 +998,77 @@ mod tests {
             .expect("expected Prompt output")
     }
 
+    fn after_first_hit() -> (GameSession, Side) {
+        let cfg = GameConfig::from_params(params(Difficulty::Basic, Format::Trials)).unwrap();
+        let (mut game, out) = GameSession::start("combo".into(), cfg, 7, 0, (false, false));
+        let side = last_prompt(&out).1;
+        game.step(400, GameInput::Trigger { side, pressed: true });
+        game.step(600, GameInput::Trigger { side, pressed: false });
+        let target = last_prompt(&game.step(1_400, GameInput::Timeout)).1;
+        (game, target)
+    }
+
+    #[test]
+    fn one_wrong_then_hit_keeps_combo_without_first_try_badge() {
+        let (mut game, target) = after_first_hit();
+        let wrong = other_side(target);
+        let out = game.step(1_800, GameInput::Trigger { side: wrong, pressed: true });
+        assert!(matches!(out.as_slice(), [GameOutput::Shot { hit: false, .. }]));
+        assert_eq!(game.streak, 1);
+        game.step(2_000, GameInput::Trigger { side: wrong, pressed: false });
+        let out = game.step(2_400, GameInput::Trigger { side: target, pressed: true });
+        assert!(matches!(out.as_slice(), [
+            GameOutput::Shot { hit: true, .. },
+            GameOutput::TrialResult(TrialResult { first_try: false, wrong_shots: 1, reaction_ms: Some(400), .. }),
+            GameOutput::GameState { streak: 2, .. },
+        ]));
+        game.step(2_600, GameInput::Trigger { side: target, pressed: false });
+        let side = last_prompt(&game.step(3_400, GameInput::Timeout)).1;
+        game.step(3_800, GameInput::Trigger { side, pressed: true });
+        assert!(matches!(&game.step(4_000, GameInput::End)[1],
+            GameOutput::SessionResult(r) if r.best_streak == 3 && r.first_try == 2 && r.badges.is_empty()));
+    }
+
+    fn twice_wrong() -> (GameSession, Side) {
+        let (mut game, target) = after_first_hit();
+        let side = other_side(target);
+        let deadline = game.next_deadline_ms();
+        game.step(1_800, GameInput::Trigger { side, pressed: true });
+        game.step(2_000, GameInput::Trigger { side, pressed: false });
+        let out = game.step(2_400, GameInput::Trigger { side, pressed: true });
+        assert!(matches!(out.as_slice(), [
+            GameOutput::Shot { hit: false, trial_index: 2, .. },
+            GameOutput::GameState { phase: GamePhase::Prompt, trial_index: 2, score: 1, streak: 0, .. },
+        ]));
+        assert_eq!(game.next_deadline_ms(), deadline);
+        game.step(2_600, GameInput::Trigger { side, pressed: false });
+        (game, target)
+    }
+
+    #[test]
+    fn second_wrong_resets_immediately_then_hit_starts_at_one() {
+        let (mut game, side) = twice_wrong();
+        let out = game.step(3_000, GameInput::Trigger { side, pressed: true });
+        assert!(matches!(out.as_slice(), [
+            GameOutput::Shot { hit: true, .. },
+            GameOutput::TrialResult(TrialResult { wrong_shots: 2, first_try: false, .. }),
+            GameOutput::GameState { phase: GamePhase::Feedback, score: 2, streak: 1, .. },
+        ]));
+    }
+
+    #[test]
+    fn replay_after_pause_does_not_rebuild_a_broken_combo() {
+        let (mut game, side) = twice_wrong();
+        game.step(2_800, GameInput::Pause);
+        let out = game.step(4_000, GameInput::Resume);
+        assert!(matches!(out[0], GameOutput::GameState { trial_index: 2, streak: 0, .. }));
+        assert_eq!(last_prompt(&out).1, side);
+        let out = game.step(4_400, GameInput::Trigger { side, pressed: true });
+        assert!(matches!(out[2], GameOutput::GameState { streak: 1, .. }));
+        assert!(matches!(&game.step(4_600, GameInput::End)[1],
+            GameOutput::SessionResult(r) if r.best_streak == 1 && r.first_try == 2));
+    }
+
     #[test]
     fn first_try_retry_miss_and_wait_center_flow() {
         let mut p = params(Difficulty::Basic, Format::Trials);
@@ -1094,7 +1174,7 @@ mod tests {
             GameOutput::GameState {
                 phase: GamePhase::Feedback,
                 score: 2,
-                streak: 0,
+                streak: 2,
                 ..
             }
         ));
@@ -1392,7 +1472,7 @@ mod tests {
         for (press_ms, release_ms, next_ms, first_try, exp_streak) in [
             (400u64, 500u64, 1_400u64, true, 1u32),
             (1_800, 1_900, 2_800, true, 2),
-            (3_400, 3_500, 4_400, false, 0),
+            (3_400, 3_500, 4_400, false, 3),
         ] {
             if !first_try {
                 let wrong = other_side(target);
@@ -1411,7 +1491,7 @@ mod tests {
         assert!(matches!(game.step(9_600, GameInput::Trigger { side: t5, pressed: true })[2], GameOutput::GameState { phase: GamePhase::Feedback, streak: 1, .. }));
         assert!(matches!(
             game.step(10_000, GameInput::Timeout).as_slice(),
-            [GameOutput::GameState { phase: GamePhase::Finished, streak: 1, remaining_ms: Some(0), .. }, GameOutput::SessionResult(SessionResult { status: SessionStatus::Completed, questions: 5, hits: 4, first_try: 3, misses: 1, best_streak: 2, .. })]
+            [GameOutput::GameState { phase: GamePhase::Finished, streak: 1, remaining_ms: Some(0), .. }, GameOutput::SessionResult(SessionResult { status: SessionStatus::Completed, questions: 5, hits: 4, first_try: 3, misses: 1, best_streak: 3, .. })]
         ));
 
         let (mut game2, out) = GameSession::start("ST2".into(), cfg, 9, 0, (false, false));

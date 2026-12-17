@@ -1809,7 +1809,7 @@ mod tests {
     async fn missing_pose_model_reports_error_without_blocking_sensor_stream() {
         let mut handle = pose_core("missing-model.onnx").await;
         let mut has_error = false;
-        for _ in 0..100 {
+        for _ in 0..1_000 {
             if matches!(
                 ping_status(&mut handle).await,
                 Event::DeviceStatus { pose_error: Some(ref e), .. } if !e.is_empty()

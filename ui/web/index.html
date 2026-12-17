@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>雙側協調</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="game-stage.css">
 </head>
 <body>
   <div id="lightball-guard-competition">
@@ -229,16 +230,17 @@
           <div class="box stack">
             <h3>初階與進階</h3>
             <p>找出較靠近的殭屍，踩住同側踏板約 0.3 秒。初階有提示，進階靠畫面位置判斷。</p>
-            <p class="small">可選 10 題或 30 秒。</p>
+            <p class="small">可選 10 題或 30 秒。第一次踩錯，放開換腳還能接回連擊。第二次踩錯或逾時，連擊歸零。倒數結束前都能再試。</p>
           </div>
           <div class="box stack">
             <h3>無限模式</h3>
             <p>光球進入金色區時，踩住同側踏板約 0.3 秒，接到後放開。每顆 100 分，漏接 5 顆結算。</p>
-            <p class="small">也可按「結束」提早結算。</p>
+            <p class="small">太早踩只會提醒。踩錯邊時，光球和計時會停下來等你放開換腳。再踩錯或沒接到，算漏接一顆，連擊歸零。也可按「結束」提早結算。</p>
           </div>
         </div>
         <div class="box stack">
           <h3>查看成績</h3>
+          <p>每次踩對都加 1 連擊，累積踩對 3 次就得到一顆星星。連擊中斷會保留集星進度，下一局重新集星。</p>
           <p>在「歷史」選擇代號並查詢，點選一局查看分數和最高連擊，或匯出踏板量測 CSV。</p>
         </div>
         <div class="row">
@@ -248,43 +250,31 @@
       </div>
     </section>
 
-    <section class="screen" data-screen="game" hidden>
-      <div class="stack">
-        <div class="row spread">
-          <h2>光球守護</h2>
-          <div class="row">
+    <section class="screen star-stage" data-screen="game" hidden>
+      <svg class="stage-sky" viewBox="0 0 1440 810" preserveAspectRatio="xMidYMid slice" aria-hidden="true"></svg>
+      <div class="stage-frame">
+        <div class="stage-top">
+          <div class="team"><svg aria-hidden="true"><use href="#logo"/></svg>星跳小隊</div>
+          <h2><svg class="ico" aria-hidden="true"><use href="#shield"/></svg>光球守護</h2>
+          <div class="stage-tools">
             <button type="button" id="game-pause-btn" class="action" disabled>暫停</button>
             <button type="button" id="game-resume-btn" class="action" disabled>繼續</button>
             <button type="button" id="game-end-btn" class="action" disabled>結束</button>
             <button type="button" id="game-pro-btn" class="action">專業檢視</button>
-            <button type="button" class="action music-button" data-game-music aria-pressed="true">背景音樂</button>
+            <button type="button" class="action music-button" data-game-music aria-pressed="true">聲音開啟</button>
           </div>
         </div>
-
-        <div class="stack">
-          <div class="row spread">
-            <span id="game-progress" class="clock">第 0／10 題</span>
-            <span id="game-score" class="combo">得分 0</span>
-          </div>
+        <div class="stage-stats">
+          <span id="game-progress">第 0／10 題</span>
+          <span id="game-score">得分 0</span>
           <div class="meter" aria-label="本題作答倒數"><span id="game-answer-bar" style="width:100%"></span></div>
         </div>
-
-        <div class="garden stack">
-          <p class="sky">踩住 0.3 秒，把最近的殭屍送回入口</p>
-          <div class="sides">
-            <span class="side-label"><img src="assets/foot-left.svg" class="side-icon" alt="">左腳</span>
-            <span class="side-label"><img src="assets/foot-right.svg" class="side-icon" alt="">右腳</span>
+        <span id="game-line-text">防線</span>
+        <div class="stage-hint">
+          <div id="game-feedback" class="stage-message" role="status">
+            <svg id="game-mascot" aria-hidden="true"><use href="#mascot"/></svg>
+            <span id="game-feedback-body">等待開始…</span>
           </div>
-          <div class="lanes">
-            <div id="game-lane-left" class="lane" aria-label="左側小徑"></div>
-            <div id="game-lane-right" class="lane" aria-label="右側小徑"></div>
-          </div>
-          <p id="game-line-text" class="line-text">防線</p>
-        </div>
-
-        <div id="game-feedback" class="feedback" aria-live="polite">
-          <span id="game-mascot" class="mascot">✦</span>
-          <span id="game-feedback-body">等待開始…</span>
         </div>
       </div>
 
@@ -312,39 +302,34 @@
       </dialog>
     </section>
 
-    <section class="screen" data-screen="rhythm" hidden>
-      <div class="stack rhythm-layout">
-        <div class="row spread">
-          <h2>光球節奏・無限模式</h2>
-          <div class="row">
+    <section class="screen star-stage" data-screen="rhythm" hidden>
+      <svg class="stage-sky" viewBox="0 0 1440 810" preserveAspectRatio="xMidYMid slice" aria-hidden="true"></svg>
+      <div class="stage-frame">
+        <div class="stage-top">
+          <div class="team"><svg aria-hidden="true"><use href="#logo"/></svg>星跳小隊</div>
+          <h2><svg class="ico" aria-hidden="true"><use href="#music"/></svg>光球節奏・無限模式</h2>
+          <div class="stage-tools">
             <button type="button" id="rhythm-equipment" class="action">設備檢查</button>
             <button type="button" id="rhythm-start" class="action primary">開始無限模式</button>
-            <button type="button" class="action music-button" data-game-music aria-pressed="true">背景音樂</button>
+            <button type="button" class="action music-button" data-game-music aria-pressed="true">聲音開啟</button>
             <button type="button" id="rhythm-pause" class="action" hidden>暫停</button>
             <button type="button" id="rhythm-resume" class="action primary" hidden>繼續</button>
             <button type="button" id="rhythm-end" class="action" hidden>結束</button>
             <button type="button" id="rhythm-retry" class="action primary" hidden>重試儲存</button>
           </div>
         </div>
-        <p class="small">光球剛進金色區就踩住同側約 0.3 秒，接住後放開。漏接 5 顆結算。</p>
-        <div class="rhythm-stats" role="group" aria-label="節奏模式計分">
-          <div><span>已玩</span><strong id="rhythm-time">0:00</strong></div>
-          <div><span>得分</span><strong id="rhythm-score">0</strong></div>
-          <div><span>接住</span><strong id="rhythm-hits">0</strong></div>
-          <div><span>漏接</span><strong id="rhythm-misses">0 / 5</strong></div>
-          <div><span>連擊</span><strong id="rhythm-streak">0</strong></div>
+        <div class="stage-stats" role="group" aria-label="節奏模式計分">
+          <span>已玩 <strong id="rhythm-time">0:00</strong></span>
+          <span>得分 <strong id="rhythm-score">0</strong></span>
+          <span>接住 <strong id="rhythm-hits">0</strong></span>
+          <span>漏接 <strong id="rhythm-misses">0 / 5</strong></span>
         </div>
-        <div class="rhythm-board" role="group" aria-label="光球下落區">
-          <div class="rhythm-lane" id="rhythm-left">
-            <div class="rhythm-hit-band" aria-hidden="true"></div>
-            <div class="rhythm-receptor"><img src="assets/foot-left.svg" alt="">左腳</div>
-          </div>
-          <div class="rhythm-lane" id="rhythm-right">
-            <div class="rhythm-hit-band" aria-hidden="true"></div>
-            <div class="rhythm-receptor"><img src="assets/foot-right.svg" alt="">右腳</div>
+        <div class="stage-hint">
+          <div class="stage-message">
+            <svg aria-hidden="true"><use href="#mascot"/></svg>
+            <span id="rhythm-feedback" role="status">踏板連線並校正後即可開始</span>
           </div>
         </div>
-        <p id="rhythm-feedback" class="rhythm-feedback" role="status">踏板連線並校正後即可開始</p>
       </div>
     </section>
 

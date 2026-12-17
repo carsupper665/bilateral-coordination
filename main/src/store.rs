@@ -274,6 +274,9 @@ pub(crate) async fn get_session(
         .await?
         .ok_or("找不到這個場次")?;
     let result = session_from_row(&row)?;
+    if result.best_streak > result.hits {
+        return Err("場次的結算與逐題明細不一致".into());
+    }
     if result.format == Format::Endless {
         return Ok((result, Vec::new()));
     }
@@ -300,6 +303,8 @@ pub(crate) async fn get_session(
     expected.started_at_ms = result.started_at_ms;
     expected.source = result.source;
     expected.calibration_version = result.calibration_version;
+    // 逐題明細無法還原暫停重出前的斷連擊，保留場次記錄的最高值。
+    expected.best_streak = result.best_streak;
     let mut stored = result.clone();
     stored.badges.retain(|badge| badge != GARDEN_ROOKIE);
     if stored != expected {
@@ -726,6 +731,64 @@ mod tests {
         assert_eq!(read_trials, trials);
         assert_eq!(read.badges, ["GardenRookie", "SharpGuard"]);
         assert_eq!(get_session(&db, "S9").await.unwrap_err().to_string(), "找不到這個場次");
+    }
+
+    #[tokio::test]
+    async fn saved_combo_survives_one_wrong_then_hit() {
+        check_saved_combo(false, 2).await;
+    }
+
+    #[tokio::test]
+    async fn saved_combo_keeps_reset_before_pause_and_replay() {
+        check_saved_combo(true, 1).await;
+    }
+
+    async fn check_saved_combo(replay: bool, expected_best: u32) {
+        use crate::game::{GameInput::*, GameOutput, GameSession};
+
+        let db = memory().await;
+        add_user(&db, "K01").await.unwrap();
+        let mut cfg = config(Difficulty::Basic, Format::Trials, "K01");
+        cfg.trials = Some(2);
+        let (mut game, start) = GameSession::start("S1".into(), cfg, 7, 0, (false, false));
+        let GameOutput::Prompt { target: first, .. } = start[1] else { panic!() };
+        let hit = game.step(400, Trigger { side: first, pressed: true });
+        game.step(600, Trigger { side: first, pressed: false });
+        let next = game.step(1_400, Timeout);
+        let GameOutput::Prompt { target, .. } = next[1] else { panic!() };
+        let wrong = if target == Side::Left { Side::Right } else { Side::Left };
+        game.step(1_800, Trigger { side: wrong, pressed: true });
+        game.step(2_000, Trigger { side: wrong, pressed: false });
+        if replay {
+            game.step(2_400, Trigger { side: wrong, pressed: true });
+            game.step(2_600, Trigger { side: wrong, pressed: false });
+            game.step(2_800, Pause);
+            let resumed = game.step(4_000, Resume);
+            assert_eq!(resumed[1], next[1]);
+        }
+        let retry = game.step(4_400, Trigger { side: target, pressed: true });
+        let (GameOutput::TrialResult(a), GameOutput::TrialResult(b)) = (&hit[1], &retry[1]) else {
+            panic!()
+        };
+        let trials = vec![a.clone(), b.clone()];
+        game.step(4_600, Trigger { side: target, pressed: false });
+        let end = game.step(5_400, Timeout);
+        let GameOutput::SessionResult(result) = &end[1] else { panic!() };
+        assert_eq!((result.hits, result.best_streak), (2, expected_best));
+        save_session(&db, result, &trials, None).await.unwrap();
+        assert_eq!(get_session(&db, "S1").await.unwrap(), (result.clone(), trials));
+    }
+
+    #[tokio::test]
+    async fn best_streak_above_hits_is_rejected_on_read() {
+        let db = memory().await;
+        add_user(&db, "K01").await.unwrap();
+        save(&db, &config(Difficulty::Basic, Format::Trials, "K01"), "S1", 1).await;
+        sqlx::query("UPDATE sessions SET best_streak = hits + 1").execute(&db).await.unwrap();
+        assert_eq!(
+            get_session(&db, "S1").await.unwrap_err().to_string(),
+            "場次的結算與逐題明細不一致"
+        );
     }
 
     #[tokio::test]

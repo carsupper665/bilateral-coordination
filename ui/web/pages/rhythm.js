@@ -1,9 +1,15 @@
+import { initStage } from "./stage.js";
 
 const FALL_MS = 3_000;
-const PREPARE_MS = 620;
 const EARLY_MS = 320;
 const LATE_MS = 450;
-const HIT_LINE = 78;
+const ENTRY_Y = 497;
+const EXIT_Y = 589;
+const START_Y = 258;
+const MIN_INTERVAL_MS = 950;
+const INITIAL_INTERVAL_MS = 1500;
+const SPEEDUP_MS = 75;
+const COACH = "光球進入金色區，踩住同側 0.3 秒，接住後放開";
 const MISS_LIMIT = 5;
 const PATTERN = ["Left", "Right", "Right", "Left", "Right", "Left", "Left", "Right"];
 
@@ -11,6 +17,7 @@ export class RhythmRound {
   constructor(mirror = false) {
     this.mirror = mirror;
     this.notes = [];
+    this.waiting = null;
     this.nextAt = FALL_MS;
     this.index = 0;
     this.hits = 0;
@@ -24,12 +31,18 @@ export class RhythmRound {
     return this.misses >= MISS_LIMIT;
   }
 
+  miss() {
+    this.notes.shift();
+    this.misses += 1;
+    this.streak = 0;
+  }
+
+  // now 為場地時間，等待換腳時不推進，也不新增光球。
   advance(now) {
+    if (this.waiting) return false;
     let missed = false;
     while (!this.finished && this.notes.length && now > this.notes[0].at + LATE_MS) {
-      this.notes.shift();
-      this.misses += 1;
-      this.streak = 0;
+      this.miss();
       missed = true;
     }
     // Only keep the notes that are on screen, even in long runs.
@@ -40,7 +53,7 @@ export class RhythmRound {
         at: this.nextAt,
         side: this.mirror ? (side === "Left" ? "Right" : "Left") : side,
       });
-      this.nextAt += Math.max(950, 1500 - 75 * Math.floor(this.index / 8));
+      this.nextAt += Math.max(MIN_INTERVAL_MS, INITIAL_INTERVAL_MS - SPEEDUP_MS * Math.floor(this.index / PATTERN.length));
       this.index += 1;
     }
     return missed;
@@ -49,13 +62,20 @@ export class RhythmRound {
   press(side, now) {
     this.advance(now);
     if (this.finished) return "finished";
-    const eligible = (note) => now >= note.at - EARLY_MS && now <= note.at + LATE_MS;
-    const index = this.notes.findIndex((note) => note.side === side && eligible(note));
-    if (index < 0) {
-      this.streak = 0;
-      return this.notes.some(eligible) ? "wrong-side" : "out-of-window";
+    // 最短間隔 950 ms 大於判定區 770 ms，同時最多一顆可接。
+    const note = this.notes[0];
+    if (!note || now < note.at - EARLY_MS) return "out-of-window";
+    if (side !== note.side) {
+      if (!this.waiting) {
+        this.waiting = note;
+        return "wrong-side";
+      }
+      this.waiting = null;
+      this.miss();
+      return "wrong-again";
     }
-    this.notes.splice(index, 1);
+    this.waiting = null;
+    this.notes.shift();
     this.hits += 1;
     this.sideHits[side] += 1;
     this.streak += 1;
@@ -64,12 +84,20 @@ export class RhythmRound {
   }
 }
 
+function noteY(until) {
+  if (until > EARLY_MS) {
+    return ENTRY_Y - (ENTRY_Y - START_Y) * (until - EARLY_MS) / (FALL_MS - EARLY_MS);
+  }
+  return ENTRY_Y + (EXIT_Y - ENTRY_Y) * (EARLY_MS - until) / (EARLY_MS + LATE_MS);
+}
+
 function formatElapsed(ms) {
   const seconds = Math.floor(ms / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-export function initRhythm(app, setMusicPlaying) {
+export function initRhythm(app, audio) {
+  const stage = initStage(app, "rhythm", audio);
   const el = (id) => document.querySelector(`#rhythm-${id}`);
   const startBtn = el("start");
   const pauseBtn = el("pause");
@@ -77,8 +105,7 @@ export function initRhythm(app, setMusicPlaying) {
   const endBtn = el("end");
   const retryBtn = el("retry");
   const feedback = el("feedback");
-  const panels = ["time", "score", "hits", "misses", "streak"].map(el);
-  const lanes = { Left: el("left"), Right: el("right") };
+  const panels = ["time", "score", "hits", "misses"].map(el);
   const nodes = new Map();
 
   let round = null;
@@ -88,11 +115,12 @@ export function initRhythm(app, setMusicPlaying) {
   let frame = 0;
   let mirror = false;
   let noteMessage = "";
-  let tone = "";
+  let waitingMessage = "";
   let wantsRhythmInput = false;
   let inputError = "";
   let sessionId = null;
   let summary = null;
+  let finalSound = null;
   let closeSave = null;
   let closePaused = false;
 
@@ -127,56 +155,56 @@ export function initRhythm(app, setMusicPlaying) {
     endBtn.hidden = phase !== "running" && phase !== "paused";
     retryBtn.hidden = phase !== "save-error";
     const showFeedback = ["running", "finished", "starting", "saving", "save-error"].includes(phase);
-    const message = showFeedback ? noteMessage : blocker || noteMessage || "準備好就開始。";
+    const message = showFeedback ? noteMessage : blocker || noteMessage || COACH;
     if (feedback.textContent !== message) feedback.textContent = message;
-    feedback.dataset.tone = phase === "running" ? tone : "";
   }
 
   function render(now) {
-    const notes = ["finished", "saving", "save-error"].includes(phase) ? [] : round?.notes ?? [];
-    for (const [note, node] of nodes) {
+    const showNotes = app.state.page === "rhythm" && !document.hidden && ["running", "paused"].includes(phase);
+    const notes = showNotes ? round.notes : [];
+    for (const [note, { node }] of nodes) {
       if (notes.includes(note)) continue;
       node.remove();
       nodes.delete(note);
     }
     for (const note of notes) {
-      let node = nodes.get(note);
-      if (!node) {
-        node = document.createElement("span");
-        node.className = "rhythm-ball";
-        node.setAttribute("aria-hidden", "true");
-        nodes.set(note, node);
-        lanes[note.side].append(node);
-      }
+      if (!nodes.has(note)) nodes.set(note, { node: stage.noteNode(note.side), beat: 0 });
+      const view = nodes.get(note);
       const until = note.at - now;
-      node.style.top = `${(1 - until / FALL_MS) * HIT_LINE}%`;
-      node.classList.toggle("is-ready", until <= PREPARE_MS);
+      const ready = until <= EARLY_MS;
+      // 只有最前方的球發出預備音，以免後面的球蓋過換腳提示。
+      const beat = Math.min(4, Math.floor(4 * (FALL_MS - until) / (FALL_MS - EARLY_MS)));
+      const cue = phase === "running" && note === notes[0] && beat > view.beat;
+      stage.moveNote(view.node, note.side, noteY(until), ready, cue ? beat : 0);
+      view.beat = beat;
     }
     const values = [
       formatElapsed(now),
       (round?.hits ?? 0) * 100,
       round?.hits ?? 0,
       `${round?.misses ?? 0} / ${MISS_LIMIT}`,
-      round?.streak ?? 0,
     ];
     for (const [i, value] of values.entries()) {
       const text = String(value);
       if (panels[i].textContent !== text) panels[i].textContent = text;
     }
-    for (const side of ["Left", "Right"]) {
-      lanes[side].classList.toggle("is-pressed", app.state.rhythmPressed[side]);
-    }
   }
 
   function runningTime(now = performance.now()) {
+    if (round.waiting) return elapsed;
     return Math.max(elapsed, elapsed + now - resumedAt);
+  }
+
+  function setPlaying(value, finalMiss = false) {
+    stage.play(value);
+    return audio.setRhythmPlaying(value, finalMiss);
   }
 
   function finish(now, closed = false) {
     cancelAnimationFrame(frame);
     frame = 0;
     elapsed = now;
-    setMusicPlaying(false);
+    finalSound = setPlaying(false, round.finished);
     summary = {
       elapsed_ms: Math.min(Math.floor(elapsed), 0xffffffff),
       left_hits: round.sideHits.Left,
@@ -213,14 +241,10 @@ export function initRhythm(app, setMusicPlaying) {
     frame = 0;
     if (phase !== "running") return;
     const current = runningTime(now);
-    const missed = round.advance(current);
-    if (round.finished) {
-      finish(current);
-      return;
-    }
-    if (missed) {
-      noteMessage = "漏接，準備下一顆。";
-      tone = "miss";
+    if (round.advance(current)) {
+      stage.score(round.streak, round.hits);
+      noteMessage = "漏接了，" + stage.rest();
+      if (round.finished) return finish(current);
       renderControls();
     }
     render(current);
@@ -233,7 +257,7 @@ export function initRhythm(app, setMusicPlaying) {
     cancelAnimationFrame(frame);
     frame = 0;
     phase = "paused";
-    setMusicPlaying(false);
+    setPlaying(false);
     noteMessage = reason;
     render(elapsed);
     renderControls();
@@ -243,11 +267,10 @@ export function initRhythm(app, setMusicPlaying) {
     if (readiness()) return;
     phase = "running";
     resumedAt = performance.now();
-    noteMessage = "看下一顆光球。";
-    tone = "";
-    setMusicPlaying(true);
+    noteMessage = round.waiting ? waitingMessage : COACH;
+    setPlaying(true);
     renderControls();
-    frame = requestAnimationFrame(tick);
+    if (!round.waiting) frame = requestAnimationFrame(tick);
   }
 
   startBtn.addEventListener("click", () => {
@@ -278,17 +301,19 @@ export function initRhythm(app, setMusicPlaying) {
     }
     if (page !== "rhythm") {
       pause("已暫停，回到這裡可以繼續。");
-      return;
     }
-    renderControls();
+    if (phase === "paused") render(elapsed);
+    if (page === "rhythm") renderControls();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) pause("已暫停，按繼續接下一顆。");
+    if (phase === "paused") render(elapsed);
   });
 
   app.onCoreEvent((event) => {
     if (event.type === "RhythmSessionStarted" && phase === "starting") {
       sessionId = event.session_id;
+      stage.reset();
       round = new RhythmRound(mirror);
       mirror = !mirror;
       elapsed = 0;
@@ -296,7 +321,7 @@ export function initRhythm(app, setMusicPlaying) {
       phase = "paused";
       noteMessage = "按繼續開始遊戲。";
       if (closeSave) finish(0, true);
-      else if (app.state.page === "rhythm" && !closePaused) resume();
+      else if (app.state.page === "rhythm" && !document.hidden && !closePaused) resume();
       render(0);
       renderControls();
       return;
@@ -313,7 +338,15 @@ export function initRhythm(app, setMusicPlaying) {
       app.state.trialResults = [];
       render(elapsed);
       renderControls();
-      if (!wasClosing && app.state.page === "rhythm") app.goTo("result");
+      if (!wasClosing && app.state.page === "rhythm") {
+        // 儲存照常送出，只有自動跳頁要等最後一音播完。
+        const finishedRound = round;
+        const showResult = () => {
+          if (app.state.page === "rhythm" && phase === "finished" && round === finishedRound) app.goTo("result");
+        };
+        if (finalSound) finalSound.then(showResult);
+        else showResult();
+      }
       return;
     }
     if (event.type === "RhythmSessionError") {
@@ -326,18 +359,34 @@ export function initRhythm(app, setMusicPlaying) {
       pause("練習已暫停。");
     }
     if (phase === "running" && event.type === "RhythmTrigger" && event.pressed) {
-      const current = runningTime();
-      const hit = round.press(event.side, current);
-      if (hit === "finished") {
-        finish(current);
-        return;
+      const now = performance.now();
+      const current = runningTime(now);
+      const waiting = round.waiting;
+      const previousMisses = round.misses;
+      const hitAt = round.notes.find(note => current <= note.at + LATE_MS)?.at;
+      const result = round.press(event.side, current);
+      if (waiting || round.waiting) {
+        // 進入或離開等待都以同一個場地時間為基準，暫停與關閉也讀這個值。
+        elapsed = current;
+        resumedAt = now;
+        cancelAnimationFrame(frame);
+        frame = !round.waiting && !round.finished ? requestAnimationFrame(tick) : 0;
       }
-      tone = hit === "hit" ? "hit" : "miss";
-      noteMessage = {
-        hit: round.streak > 1 ? `接住了！連擊 ${round.streak}` : "接住了！",
-        "wrong-side": "光球在另一側。",
-        "out-of-window": "等光球進到金色區再踩住。",
-      }[hit];
+      if (result === "hit") {
+        const y = noteY(hitAt - current);
+        noteMessage = stage.win(event.side, round.streak, round.hits, !!waiting, y);
+      } else if (result === "wrong-side") {
+        stage.score(round.streak, round.hits);
+        waitingMessage = stage.wrong(event.side);
+        noteMessage = waitingMessage;
+      } else if (round.misses > previousMisses) {
+        stage.score(round.streak, round.hits);
+        noteMessage = "漏接了，" + stage.rest(result === "wrong-again" ? event.side : null);
+        if (round.finished) return finish(current);
+      } else {
+        audio.sound("early", event.side === "Left" ? 0 : 1);
+        noteMessage = "先放開，等光球進到金色區再踩住。";
+      }
       render(current);
       renderControls();
     } else if (phase !== "running" &&
