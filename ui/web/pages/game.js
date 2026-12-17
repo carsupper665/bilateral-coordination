@@ -75,7 +75,7 @@ export function initGame(app, audio) {
     stage.prompt(ev);
     answerBar.style.width = "100%";
     answerAnim = { startAt: performance.now(), durationMs: ev.answer_ms, running: true };
-    feedbackBody.textContent = "哪隻小殭屍比較近？踩住那一側 0.3 秒";
+    feedbackBody.textContent = "哪隻小殭屍比較近？用那邊的手按住 0.3 秒";
     ensureRaf();
   }
 
@@ -157,7 +157,7 @@ export function initGame(app, audio) {
         stage.hideMobs();
         answerBar.style.width = "100%";
         lineText.textContent = "回到中間";
-        feedbackBody.textContent = "先放開踏板，回到中間";
+        feedbackBody.textContent = "先把手放開，回到中間";
       } else {
         lineText.textContent = "防線";
       }
@@ -201,7 +201,7 @@ export function initGame(app, audio) {
         wrongShots += 1;
         if (wrongShots === 1) feedbackBody.textContent = stage.wrong(ev.side);
         else if (wrongShots === 2) feedbackBody.textContent = stage.rest(ev.side);
-        else feedbackBody.textContent = `放開，換${ev.side === "Left" ? "右" : "左"}腳再試一次`;
+        else feedbackBody.textContent = `放開，換${ev.side === "Left" ? "右" : "左"}手再試一次`;
       }
     } else if (ev.type === "TrialResult") {
       if (ev.session_id === sessionId) app.state.trialResults.push(ev);

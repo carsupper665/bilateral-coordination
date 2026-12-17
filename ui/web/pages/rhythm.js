@@ -9,7 +9,7 @@ const START_Y = 258;
 const MIN_INTERVAL_MS = 950;
 const INITIAL_INTERVAL_MS = 1500;
 const SPEEDUP_MS = 75;
-const COACH = "光球進入金色區，踩住同側 0.3 秒，接住後放開";
+const COACH = "光球進入金色區，用同側的手按住 0.3 秒，接住後放開";
 const MISS_LIMIT = 5;
 const PATTERN = ["Left", "Right", "Right", "Left", "Right", "Left", "Left", "Right"];
 
@@ -37,7 +37,7 @@ export class RhythmRound {
     this.streak = 0;
   }
 
-  // now 為場地時間，等待換腳時不推進，也不新增光球。
+  // now 為場地時間，等待換手時不推進，也不新增光球。
   advance(now) {
     if (this.waiting) return false;
     let missed = false;
@@ -172,7 +172,7 @@ export function initRhythm(app, audio) {
       const view = nodes.get(note);
       const until = note.at - now;
       const ready = until <= EARLY_MS;
-      // 只有最前方的球發出預備音，以免後面的球蓋過換腳提示。
+      // 只有最前方的球發出預備音，以免後面的球蓋過換手提示。
       const beat = Math.min(4, Math.floor(4 * (FALL_MS - until) / (FALL_MS - EARLY_MS)));
       const cue = phase === "running" && note === notes[0] && beat > view.beat;
       stage.moveNote(view.node, note.side, noteY(until), ready, cue ? beat : 0);
@@ -385,7 +385,7 @@ export function initRhythm(app, audio) {
         if (round.finished) return finish(current);
       } else {
         audio.sound("early", event.side === "Left" ? 0 : 1);
-        noteMessage = "先放開，等光球進到金色區再踩住。";
+        noteMessage = "先放開，等光球進到金色區再按住。";
       }
       render(current);
       renderControls();

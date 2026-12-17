@@ -27,7 +27,7 @@ export const definitions = `<svg width="0" height="0" aria-hidden="true" class="
 <use href="#buddy" transform="translate(12 -3) rotate(10)"/>
 <use href="#spark" color="#fff6b1" x="-37" y="-32"/><use href="#spark" transform="translate(58 23) scale(.68)" color="#fff"/>
 </symbol>
-<symbol id="foot" viewBox="0 0 38 53"><path d="M7 23C10 13 26 10 31 19C36 27 29 33 29 42C29 52 17 54 13 45C11 39 4 33 7 23Z"/><ellipse cx="29" cy="7.3" rx="5.4" ry="7"/><ellipse cx="18" cy="6" rx="3.9" ry="5"/><ellipse cx="9.8" cy="9.3" rx="3.2" ry="4.1"/><ellipse cx="4.5" cy="15.5" rx="2.8" ry="3.6"/><ellipse cx="3" cy="22" rx="2.3" ry="2.8"/></symbol>
+<symbol id="hand" viewBox="0 0 38 53"><path d="M4 27H26V39Q26 52 15 52Q4 52 4 39Z"/><rect x="4" y="15" width="4.7" height="20" rx="2.35"/><rect x="9.8" y="7" width="4.8" height="26" rx="2.4"/><rect x="15.7" y="3" width="4.8" height="30" rx="2.4"/><rect x="21.4" y="8" width="4.7" height="26" rx="2.35"/><path d="M22 47Q32 43 36.4 30Q37 26.6 34.2 26Q32 25.8 31 28.4Q29 33.5 24 36Z"/></symbol>
 <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 21 5V11Q21 18 12 22Q3 18 3 11V5Z" fill="none"/><path d="m12 7 1.6 3.1 3.4.6-2.5 2.4.5 3.4-3-1.6-3 1.6.5-3.4L7 10.7l3.4-.6Z" stroke="none"/></symbol>
 <symbol id="music" viewBox="0 0 24 24"><path d="M9 17V6L21 3V15M9 9 21 6" fill="none"/><ellipse cx="5.8" cy="17.6" rx="3.3" ry="2.8"/><ellipse cx="17.8" cy="15" rx="3.3" ry="2.8"/></symbol>
 <symbol id="sound" viewBox="0 0 24 24"><path d="M3 9H7L12 5V19L7 15H3Z"/><path d="M16 8Q20 12 16 16M19 4Q26 12 19 20" fill="none"/></symbol>

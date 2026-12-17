@@ -17,7 +17,7 @@ export function initStage(app, mode, audio) {
   if (!document.querySelector(".stage-defs")) root.parentElement.insertAdjacentHTML("afterbegin", definitions);
   root.querySelector(".stage-sky").innerHTML = sky();
   frame.insertAdjacentHTML("beforeend", `
-    <div class="bank" title="每踩對三次，收集一顆星星">
+    <div class="bank" title="每按對三次，收集一顆星星">
       <svg aria-hidden="true"><use href="#mascot"/></svg>星星 <b>0</b>
     </div>
     <svg class="stage-combo" viewBox="0 0 362 136" role="img">${comboArt()}</svg>
@@ -27,8 +27,8 @@ export function initStage(app, mode, audio) {
     ${SIDES.map((side, i) => `
       <div class="pad ${i ? "right" : ""}">
         <div class="face">
-          <svg style="transform:scaleX(${i ? -1 : 1})" aria-hidden="true"><use href="#foot"/></svg>
-          <strong>${i ? "右" : "左"}腳</strong><div class="fill"></div>
+          <svg style="transform:scaleX(${i ? -1 : 1})" aria-hidden="true"><use href="#hand"/></svg>
+          <strong>${i ? "右" : "左"}手</strong><div class="fill"></div>
         </div>
       </div>`).join("")}
     <svg class="stage-fx" viewBox="0 0 1440 810" aria-hidden="true"></svg>`);
@@ -290,7 +290,7 @@ export function initStage(app, mode, audio) {
   function wrong(side) {
     feedback(side);
     audio.sound("oops", SIDES.indexOf(side));
-    return `放開，換${side === "Left" ? "右" : "左"}腳，還能接回來！`;
+    return `放開，換${side === "Left" ? "右" : "左"}手，還能接回來！`;
   }
 
   function rest(side = null) {

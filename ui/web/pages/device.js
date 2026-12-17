@@ -96,8 +96,8 @@ export function initDevice(app) {
     const rightOn = connected && pressed.Right;
     lampLeft.classList.toggle("sun", leftOn);
     lampRight.classList.toggle("sun", rightOn);
-    lampLeftState.textContent = leftOn ? "踩下" : "放開";
-    lampRightState.textContent = rightOn ? "踩下" : "放開";
+    lampLeftState.textContent = leftOn ? "按下" : "放開";
+    lampRightState.textContent = rightOn ? "按下" : "放開";
     updateStartButton();
   }
 
